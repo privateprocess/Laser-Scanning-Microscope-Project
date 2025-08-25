@@ -1,0 +1,4 @@
+(fp_lib_table
+  (lib (name elec-parts)(type KiCad)(uri /home/thasti/projekte/dvdlaser/ctrl/elec-parts-library/footprints.pretty)(options "")(descr ""))
+  (lib (name dvdlaserctrl)(type KiCad)(uri ${KIPRJMOD}/dvdlaserctrl.pretty)(options "")(descr ""))
+)

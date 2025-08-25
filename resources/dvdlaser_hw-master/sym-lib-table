@@ -1,0 +1,3 @@
+(sym_lib_table
+  (lib (name dvdlaserctrl)(type Legacy)(uri ${KIPRJMOD}/dvdlaserctrl.lib)(options "")(descr ""))
+)
