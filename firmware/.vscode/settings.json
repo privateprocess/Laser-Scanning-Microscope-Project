@@ -17,6 +17,9 @@
     "cmake.configureOnOpen": true,
     "cmake.generator": "Ninja",
     "cmake.cmakePath": "${userHome}/.pico-sdk/cmake/v3.31.5/bin/cmake",
+    "cmake.environment": {
+        "PATH": "${env:HOME}/.pico-sdk/ninja/v1.12.1:${env:HOME}/.pico-sdk/toolchain/14_2_Rel1/bin:${env:PATH}"
+    },
     "C_Cpp.debugShortcut": false,
     "terminal.integrated.env.windows": {
         "PICO_SDK_PATH": "${env:USERPROFILE}/.pico-sdk/sdk/2.2.0",
