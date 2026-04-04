@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "Laser_Microscope_Common")(type "KiCad")(uri "/Users/eriwang/Desktop/Laser-Scanning-Microscope-Project/kicad/common/Laser_Microscope_Common.kicad_sym")(options "")(descr ""))
+)

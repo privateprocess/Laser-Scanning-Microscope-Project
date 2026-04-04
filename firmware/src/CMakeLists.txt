@@ -2,7 +2,6 @@
 add_executable(firmware
     main.cpp
     hardware/MT6835_encoder.cpp
-    hardware/TMC2209_motor_driver.cpp
     hardware/voice_coil_motor.cpp
     motion_control/kinematic_model.cpp
     motion_control/motion_controller.cpp
@@ -20,8 +19,15 @@ pico_enable_stdio_usb(firmware 1)
 
 # Add the standard library to the build
 target_link_libraries(firmware
-    pico_stdlib
-    hardware_pio
+    pico_stdlib           # stdio, sleep, time utilities
+    pico_multicore        # multicore_launch_core1, FIFO
+    hardware_spi          # spi_init, spi_write_blocking, …
+    hardware_dma          # dma_claim_unused_channel, dma_channel_configure, …
+    hardware_irq          # irq_set_exclusive_handler
+    hardware_timer        # add_repeating_timer_us
+    hardware_clocks       # clock_get_hz
+    hardware_gpio         # gpio_set_function, gpio_put, …
+    m                     # libm
 )
 
 # Add the standard include files to the build

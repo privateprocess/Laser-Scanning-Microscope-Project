@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "DVDLaserScanner-rescue")(type "Legacy")(uri "${KIPRJMOD}/DVDLaserScanner-rescue.lib")(options "")(descr ""))
+)
