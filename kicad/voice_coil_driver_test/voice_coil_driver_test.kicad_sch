@@ -1100,16 +1100,6 @@
 	)
 	(wire
 		(pts
-			(xy 85.09 46.99) (xy 85.09 58.42)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "1bf01914-4296-4cb1-a575-f24b57d93df7")
-	)
-	(wire
-		(pts
 			(xy 115.57 50.8) (xy 120.65 50.8)
 		)
 		(stroke
@@ -1150,13 +1140,33 @@
 	)
 	(wire
 		(pts
-			(xy 187.96 52.07) (xy 179.07 52.07)
+			(xy 88.9 41.91) (xy 91.44 41.91)
 		)
 		(stroke
 			(width 0)
 			(type default)
 		)
-		(uuid "54e3bb80-9c7a-4421-9da4-aaa2926da3a6")
+		(uuid "5c52c196-0900-4213-bdfe-c126e0cc64c3")
+	)
+	(wire
+		(pts
+			(xy 88.9 36.83) (xy 88.9 41.91)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "630b2df6-6cb6-4240-86e4-33bc035e1e44")
+	)
+	(wire
+		(pts
+			(xy 179.07 52.07) (xy 203.2 52.07)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "6783bc06-354b-456f-b526-9d9569c5854e")
 	)
 	(wire
 		(pts
@@ -1167,16 +1177,6 @@
 			(type default)
 		)
 		(uuid "71668849-6696-4654-83f6-891f11cc77c5")
-	)
-	(wire
-		(pts
-			(xy 87.63 41.91) (xy 91.44 41.91)
-		)
-		(stroke
-			(width 0)
-			(type default)
-		)
-		(uuid "7a26301c-c92d-416e-849d-59c9e66fa0f0")
 	)
 	(wire
 		(pts
@@ -1217,6 +1217,36 @@
 			(type default)
 		)
 		(uuid "95c2b93c-4e37-4587-8dca-2a4d1c76ca96")
+	)
+	(wire
+		(pts
+			(xy 78.74 36.83) (xy 88.9 36.83)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a4ccc808-3aa8-4924-85da-f4af1da639bd")
+	)
+	(wire
+		(pts
+			(xy 85.09 46.99) (xy 85.09 58.42)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "a83373ee-9265-4ba6-b42d-d8381794c4b7")
+	)
+	(wire
+		(pts
+			(xy 179.07 44.45) (xy 179.07 52.07)
+		)
+		(stroke
+			(width 0)
+			(type default)
+		)
+		(uuid "b0562a54-e4e6-453a-9757-8d9c6116e6c7")
 	)
 	(wire
 		(pts
@@ -1270,29 +1300,7 @@
 	)
 	(global_label "VREF1"
 		(shape input)
-		(at 88.9 41.91 180)
-		(fields_autoplaced yes)
-		(effects
-			(font
-				(size 1.27 1.27)
-			)
-			(justify right)
-		)
-		(uuid "036c893a-d87e-4584-8b5a-cbd46cabf850")
-		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 80.1091 41.91 0)
-			(effects
-				(font
-					(size 1.27 1.27)
-				)
-				(justify right)
-				(hide yes)
-			)
-		)
-	)
-	(global_label "VREF1"
-		(shape input)
-		(at 187.96 52.07 0)
+		(at 203.2 52.07 0)
 		(fields_autoplaced yes)
 		(effects
 			(font
@@ -1302,7 +1310,29 @@
 		)
 		(uuid "09a242dc-6b97-4f5e-97bd-729e3ea87fac")
 		(property "Intersheetrefs" "${INTERSHEET_REFS}"
-			(at 196.7509 52.07 0)
+			(at 211.9909 52.07 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+				(hide yes)
+			)
+		)
+	)
+	(global_label "T1-"
+		(shape input)
+		(at 179.07 44.45 90)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify left)
+		)
+		(uuid "1c37c0b4-e9c5-4c8d-9667-ddbfea76af39")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 179.07 37.7153 90)
 			(effects
 				(font
 					(size 1.27 1.27)
@@ -1330,6 +1360,28 @@
 					(size 1.27 1.27)
 				)
 				(justify left)
+				(hide yes)
+			)
+		)
+	)
+	(global_label "VREF1"
+		(shape input)
+		(at 78.74 36.83 180)
+		(fields_autoplaced yes)
+		(effects
+			(font
+				(size 1.27 1.27)
+			)
+			(justify right)
+		)
+		(uuid "869b27ca-539f-408f-8bd5-0cd9bddebb17")
+		(property "Intersheetrefs" "${INTERSHEET_REFS}"
+			(at 69.9491 36.83 0)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify right)
 				(hide yes)
 			)
 		)
@@ -1776,7 +1828,7 @@
 				(hide yes)
 			)
 		)
-		(property "Sim.Params" "dc=1.65 ampl=1.65 f=1k"
+		(property "Sim.Params" "dc=2.5 ampl=2.5 f=1k"
 			(at 44.45 54.4801 0)
 			(effects
 				(font
@@ -1969,7 +2021,7 @@
 				(hide yes)
 			)
 		)
-		(property "Value" "8.2k"
+		(property "Value" "10k"
 			(at 106.68 54.61 90)
 			(effects
 				(font
@@ -2348,7 +2400,7 @@
 				)
 			)
 		)
-		(property "Value" "270k"
+		(property "Value" "37.9k"
 			(at 74.93 43.18 90)
 			(effects
 				(font
@@ -2417,7 +2469,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "4.7k"
+		(property "Value" "5.1k"
 			(at 140.97 55.8799 0)
 			(effects
 				(font
@@ -2610,7 +2662,7 @@
 		(dnp no)
 		(fields_autoplaced yes)
 		(uuid "c1e00faa-2663-495f-9b2c-d79693279bed")
-		(property "Reference" "V3"
+		(property "Reference" "V5"
 			(at 203.2 27.8101 0)
 			(effects
 				(font
@@ -2619,7 +2671,7 @@
 				(justify left)
 			)
 		)
-		(property "Value" "3.3"
+		(property "Value" "5"
 			(at 203.2 30.3501 0)
 			(effects
 				(font
@@ -2692,7 +2744,7 @@
 		(instances
 			(project ""
 				(path "/3fc12c45-6336-47ef-b51f-51c0e25627b0"
-					(reference "V3")
+					(reference "V5")
 					(unit 1)
 				)
 			)
@@ -2783,7 +2835,7 @@
 				(justify right)
 			)
 		)
-		(property "Value" "4.7k"
+		(property "Value" "5.1k"
 			(at 140.97 45.7199 0)
 			(effects
 				(font

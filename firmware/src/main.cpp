@@ -1,53 +1,92 @@
-/**
- * Copyright (c) 2020 Raspberry Pi (Trading) Ltd.
- *
- * SPDX-License-Identifier: BSD-3-Clause
- */
-
+#include <math.h>
 #include "pico/stdlib.h"
+#include "hardware/spi.h"
 
-// Pico W devices use a GPIO on the WIFI chip for the LED,
-// so when building for Pico W, CYW43_WL_GPIO_LED_PIN will be defined
-#ifdef CYW43_WL_GPIO_LED_PIN
-#include "pico/cyw43_arch.h"
-#endif
+#define DAC_SPI_PORT    spi0
+#define DAC_PIN_SCK     2
+#define DAC_PIN_MOSI    3
+#define DAC_PIN_CS      5
+#define DAC_PIN_LDAC    6
 
-#ifndef LED_DELAY_MS
-#define LED_DELAY_MS 250
-#endif
+#define STEPS       360
+#define TARGET_HZ   50
+#define STEP_US     (1000000 / (STEPS * TARGET_HZ))
 
-// Perform initialisation
-int pico_led_init(void) {
-#if defined(PICO_DEFAULT_LED_PIN)
-    // A device like Pico that uses a GPIO for the LED will define PICO_DEFAULT_LED_PIN
-    // so we can use normal GPIO functionality to turn the led on and off
-    gpio_init(PICO_DEFAULT_LED_PIN);
-    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
-    return PICO_OK;
-#elif defined(CYW43_WL_GPIO_LED_PIN)
-    // For Pico W devices we need to initialise the driver etc
-    return cyw43_arch_init();
-#endif
+namespace MCP4922 {
+    struct conf_bits {
+        bool channel;    // false = ch A, true = ch B
+        bool gain;       // true = 1x, false = 2x
+        bool buffering;  // true = buffered VREF
+        bool shutdown;   // true = active, false = shutdown
+    };
+
+    static inline uint16_t format_command(struct conf_bits conf, uint16_t data_12bit) {
+        uint16_t cmd = data_12bit & 0x0FFF;
+        cmd |= (uint16_t)conf.channel   << 15;
+        cmd |= (uint16_t)conf.buffering << 14;
+        cmd |= (uint16_t)conf.gain      << 13;
+        cmd |= (uint16_t)conf.shutdown  << 12;
+        return cmd;
+    }
 }
 
-// Turn the led on or off
-void pico_set_led(bool led_on) {
-#if defined(PICO_DEFAULT_LED_PIN)
-    // Just set the GPIO on or off
-    gpio_put(PICO_DEFAULT_LED_PIN, led_on);
-#elif defined(CYW43_WL_GPIO_LED_PIN)
-    // Ask the wifi "driver" to set the GPIO on or off
-    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led_on);
-#endif
+namespace MCP3208 {
+    struct conf_bits {
+        bool channel;    // false = ch 0-3, true = ch 4-7
+        bool mode;       // true = single-ended, false = differential
+    };
+
+    static inline uint8_t format_command(struct conf_bits conf, uint8_t channel_3bit) {
+        uint8_t cmd = channel_3bit & 0x07;
+        cmd |= (uint8_t)conf.channel << 3;
+        cmd |= (uint8_t)conf.mode    << 2;
+        return cmd;
+    }
 }
 
 int main() {
-    int rc = pico_led_init();
-    hard_assert(rc == PICO_OK);
+    stdio_init_all();
+
+    spi_init(DAC_SPI_PORT, 20000000);
+    spi_set_format(DAC_SPI_PORT, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+    gpio_set_function(DAC_PIN_SCK,  GPIO_FUNC_SPI);
+    gpio_set_function(DAC_PIN_MOSI, GPIO_FUNC_SPI);
+
+    gpio_init(DAC_PIN_CS);
+    gpio_set_dir(DAC_PIN_CS, GPIO_OUT);
+    gpio_put(DAC_PIN_CS, 1);
+
+    gpio_init(DAC_PIN_LDAC);
+    gpio_set_dir(DAC_PIN_LDAC, GPIO_OUT);
+    gpio_put(DAC_PIN_LDAC, 0); // tie low: latch updates on CS rising edge
+
+    struct MCP4922::conf_bits conf = {
+        .channel   = false,  // channel A
+        .gain      = true,   // 2x gain
+        .buffering = true,   // buffered VREF
+        .shutdown  = true    // active (not shutdown)
+    };
+
+    // Precompute sine table once
+    uint16_t sine_table[STEPS];
+    for (int i = 0; i < STEPS; i++) {
+        float angle = i * (float)M_PI / 180.0f;
+        sine_table[i] = (uint16_t)((sinf(angle) + 1.0f) * 2047.5f);
+    }
+
     while (true) {
-        pico_set_led(true);
-        sleep_ms(LED_DELAY_MS);
-        pico_set_led(false);
-        sleep_ms(LED_DELAY_MS);
+        for (int i = 0; i < STEPS; i++) {
+            uint64_t t = time_us_64();  // timestamp at start of step
+
+            uint16_t cmd = MCP4922::format_command(conf, sine_table[i]);
+            gpio_put(DAC_PIN_CS, 0);
+            spi_write16_blocking(DAC_SPI_PORT, &cmd, 1);
+            gpio_put(DAC_PIN_CS, 1);
+            
+            // Sleep only the remaining time in this step
+            int64_t elapsed = (int64_t)(time_us_64() - t);
+            int64_t remaining = STEP_US - elapsed;
+            if (remaining > 0) sleep_us(remaining);
+        }
     }
 }

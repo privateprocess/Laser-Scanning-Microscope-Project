@@ -1,10 +1,10 @@
 # Add executable. Default name is the project name, version 0.1
 add_executable(firmware
     main.cpp
-    hardware/MT6835_encoder.cpp
-    hardware/voice_coil_motor.cpp
-    motion_control/kinematic_model.cpp
-    motion_control/motion_controller.cpp
+    # hardware_drivers/MCP4922.cpp
+    # hardware_drivers/MCP3208.cpp
+    # motion_control/kinematic_model.cpp
+    # motion_control/motion_controller.cpp
 )
 
 pico_set_program_name(firmware "firmware")
