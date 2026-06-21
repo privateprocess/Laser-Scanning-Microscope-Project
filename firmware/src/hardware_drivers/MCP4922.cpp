@@ -4,6 +4,7 @@
 #include "hardware/gpio.h"
 #include "hardware/dma.h"
 #include "hardware/irq.h"
+#include <cstdint>
 
 MCP4922* MCP4922::s_instance = nullptr;
 

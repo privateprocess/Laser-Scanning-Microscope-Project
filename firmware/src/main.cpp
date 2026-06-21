@@ -1,92 +1,76 @@
 #include <math.h>
+#include <stdio.h>
+#include <string.h>
 #include "pico/stdlib.h"
-#include "hardware/spi.h"
+#include <hardware/spi.h>
+#include <cstdint>
 
-#define DAC_SPI_PORT    spi0
-#define DAC_PIN_SCK     2
-#define DAC_PIN_MOSI    3
-#define DAC_PIN_CS      5
-#define DAC_PIN_LDAC    6
+#define STEP_PIN            2
+#define DIR_PIN             3
+#define EN_PIN              4
+#define DIAG_PIN            5
+#define MS1_PIN             6
+#define MS2_PIN             7
 
-#define STEPS       360
-#define TARGET_HZ   50
-#define STEP_US     (1000000 / (STEPS * TARGET_HZ))
+typedef enum {
+    TMC2209_MICROSTEPS_8 = 0,
+    TMC2209_MICROSTEPS_32 = 1,
+    TMC2209_MICROSTEPS_64 = 2,
+    TMC2209_MICROSTEPS_16 = 3,
+} TMC2209_MICROSTEPS_t;
 
-namespace MCP4922 {
-    struct conf_bits {
-        bool channel;    // false = ch A, true = ch B
-        bool gain;       // true = 1x, false = 2x
-        bool buffering;  // true = buffered VREF
-        bool shutdown;   // true = active, false = shutdown
-    };
-
-    static inline uint16_t format_command(struct conf_bits conf, uint16_t data_12bit) {
-        uint16_t cmd = data_12bit & 0x0FFF;
-        cmd |= (uint16_t)conf.channel   << 15;
-        cmd |= (uint16_t)conf.buffering << 14;
-        cmd |= (uint16_t)conf.gain      << 13;
-        cmd |= (uint16_t)conf.shutdown  << 12;
-        return cmd;
-    }
+void set_microsteps(uint ms1_pin, uint ms2_pin, TMC2209_MICROSTEPS_t microsteps) {
+    gpio_put(ms1_pin, (microsteps >> 0) & 0x1);
+    gpio_put(ms2_pin, (microsteps >> 1) & 0x1);
 }
 
-namespace MCP3208 {
-    struct conf_bits {
-        bool channel;    // false = ch 0-3, true = ch 4-7
-        bool mode;       // true = single-ended, false = differential
-    };
-
-    static inline uint8_t format_command(struct conf_bits conf, uint8_t channel_3bit) {
-        uint8_t cmd = channel_3bit & 0x07;
-        cmd |= (uint8_t)conf.channel << 3;
-        cmd |= (uint8_t)conf.mode    << 2;
-        return cmd;
+void move(uint32_t pulses, uint32_t pps) {
+    uint32_t half_period_us = 500000 / pps;
+    for (uint32_t i = 0; i < pulses; i++) {
+        gpio_put(STEP_PIN, 1);
+        sleep_us(half_period_us);
+        gpio_put(STEP_PIN, 0);
+        sleep_us(half_period_us);
     }
 }
 
 int main() {
     stdio_init_all();
 
-    spi_init(DAC_SPI_PORT, 20000000);
-    spi_set_format(DAC_SPI_PORT, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
-    gpio_set_function(DAC_PIN_SCK,  GPIO_FUNC_SPI);
-    gpio_set_function(DAC_PIN_MOSI, GPIO_FUNC_SPI);
+    TMC2209_MICROSTEPS_t microsteps = TMC2209_MICROSTEPS_8;
 
-    gpio_init(DAC_PIN_CS);
-    gpio_set_dir(DAC_PIN_CS, GPIO_OUT);
-    gpio_put(DAC_PIN_CS, 1);
+    gpio_init(STEP_PIN);
+    gpio_set_dir(STEP_PIN, GPIO_OUT);
+    gpio_init(DIR_PIN);
+    gpio_set_dir(DIR_PIN, GPIO_OUT);
+    gpio_init(EN_PIN);
+    gpio_set_dir(EN_PIN, GPIO_OUT);
+    gpio_init(MS1_PIN);
+    gpio_set_dir(MS1_PIN, GPIO_OUT);
+    gpio_init(MS2_PIN);
+    gpio_set_dir(MS2_PIN, GPIO_OUT);
 
-    gpio_init(DAC_PIN_LDAC);
-    gpio_set_dir(DAC_PIN_LDAC, GPIO_OUT);
-    gpio_put(DAC_PIN_LDAC, 0); // tie low: latch updates on CS rising edge
+    set_microsteps(MS1_PIN, MS2_PIN, microsteps);
+    gpio_put(EN_PIN, 0);
 
-    struct MCP4922::conf_bits conf = {
-        .channel   = false,  // channel A
-        .gain      = true,   // 2x gain
-        .buffering = true,   // buffered VREF
-        .shutdown  = true    // active (not shutdown)
-    };
-
-    // Precompute sine table once
-    uint16_t sine_table[STEPS];
-    for (int i = 0; i < STEPS; i++) {
-        float angle = i * (float)M_PI / 180.0f;
-        sine_table[i] = (uint16_t)((sinf(angle) + 1.0f) * 2047.5f);
-    }
+    char cmd[8];
+    unsigned int pulses, pps;
 
     while (true) {
-        for (int i = 0; i < STEPS; i++) {
-            uint64_t t = time_us_64();  // timestamp at start of step
-
-            uint16_t cmd = MCP4922::format_command(conf, sine_table[i]);
-            gpio_put(DAC_PIN_CS, 0);
-            spi_write16_blocking(DAC_SPI_PORT, &cmd, 1);
-            gpio_put(DAC_PIN_CS, 1);
-            
-            // Sleep only the remaining time in this step
-            int64_t elapsed = (int64_t)(time_us_64() - t);
-            int64_t remaining = STEP_US - elapsed;
-            if (remaining > 0) sleep_us(remaining);
+        printf("> ");
+        fflush(stdout);
+        if (scanf("%7s %u %u", cmd, &pulses, &pps) == 3 && pps > 0) {
+            if (strcmp(cmd, "CW") == 0) {
+                gpio_put(DIR_PIN, 1);
+                move(pulses, pps);
+                printf("Done.\n");
+            } else if (strcmp(cmd, "CCW") == 0) {
+                gpio_put(DIR_PIN, 0);
+                move(pulses, pps);
+                printf("Done.\n");
+            } else {
+                printf("Usage: CW <pulses> <pps>  or  CCW <pulses> <pps>\n");
+            }
         }
     }
 }
