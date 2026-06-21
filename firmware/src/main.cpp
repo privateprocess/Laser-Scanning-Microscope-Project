@@ -56,6 +56,12 @@ int main() {
     char cmd[8];
     unsigned int pulses, pps;
 
+    while (!stdio_usb_connected()) {
+        sleep_ms(100);
+    }
+    // now safe to use printf/scanf
+
+
     while (true) {
         printf("> ");
         fflush(stdout);
@@ -71,6 +77,9 @@ int main() {
             } else {
                 printf("Usage: CW <pulses> <pps>  or  CCW <pulses> <pps>\n");
             }
+        } else {
+            int c;
+            while ((c = getchar_timeout_us(0)) != PICO_ERROR_TIMEOUT && c != '\n') {}
         }
     }
 }
