@@ -1,0 +1,4 @@
+* SPICE model rectifier diode ***1N5819***
+*
+.model 1N5819 D(Is=31.7u Rs=0.051 N=1.373 Cjo=110p M=0.35 Vj=0.39
++ Tt=0 Eg=0.69 Xti=2 Bv=40 Ibv=10u)

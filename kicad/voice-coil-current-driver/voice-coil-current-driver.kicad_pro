@@ -658,7 +658,7 @@
         "uuid": "19865b37-4fb2-402c-87a0-397d008a7909"
       }
     ],
-    "used_designators": "R4,RV1,U1,U3",
+    "used_designators": "U1,U3,RV1,R4",
     "variants": []
   },
   "sheets": [

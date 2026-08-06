@@ -1,3 +1,5 @@
 (sym_lib_table
-  (lib (name dvdlaserctrl)(type Legacy)(uri ${KIPRJMOD}/dvdlaserctrl.lib)(options "")(descr ""))
+	(version 7)
+	(lib (name "dvdlaserctrl") (type "Legacy") (uri "${KIPRJMOD}/dvdlaserctrl.lib") (options "") (descr ""))
+	(lib (name "dvdlaserctrl-cache") (type "Legacy") (uri "/home/ericwang/Desktop/Laser-Scanning-Microscope-Project/resources/dvdlaser_hw-master/dvdlaserctrl-cache.lib") (options "") (descr "Legacy project cache library"))
 )

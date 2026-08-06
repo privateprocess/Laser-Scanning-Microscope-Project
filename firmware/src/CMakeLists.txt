@@ -1,11 +1,13 @@
 # Add executable. Default name is the project name, version 0.1
 add_executable(firmware
     main.cpp
-    # hardware_drivers/MCP4922.cpp
-    # hardware_drivers/MCP3208.cpp
-    # motion_control/kinematic_model.cpp
-    # motion_control/motion_controller.cpp
 )
+# Each subdirectory adds its own sources to the firmware target.
+add_subdirectory(aquisition)
+add_subdirectory(drivers)
+add_subdirectory(io)
+add_subdirectory(motion)
+add_subdirectory(scan)
 
 pico_set_program_name(firmware "firmware")
 pico_set_program_version(firmware "0.1")
