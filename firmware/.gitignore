@@ -69,3 +69,7 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# Python client/test caches
+__pycache__/
+*.py[cod]

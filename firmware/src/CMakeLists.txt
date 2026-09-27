@@ -3,7 +3,6 @@ add_executable(firmware
     main.cpp
 )
 # Each subdirectory adds its own sources to the firmware target.
-add_subdirectory(aquisition)
 add_subdirectory(drivers)
 add_subdirectory(io)
 add_subdirectory(motion)
@@ -11,6 +10,14 @@ add_subdirectory(scan)
 
 pico_set_program_name(firmware "firmware")
 pico_set_program_version(firmware "0.1")
+
+# Emit firmware.elf/.uf2/.bin/.hex into build/ rather than build/src/, which is
+# where the Pico VS Code extension looks for the debug target.
+# (pico_add_uf2_output keys off ARCHIVE_OUTPUT_DIRECTORY, not RUNTIME_.)
+set_target_properties(firmware PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+)
 
 # Generate PIO header
 pico_generate_pio_header(firmware ${CMAKE_CURRENT_LIST_DIR}/blink.pio)

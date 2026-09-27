@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include "pico/stdlib.h"
+#include "pico/time.h"
 
 // Driver for the TMC2209 stepper driver in step/dir mode.
 //
@@ -9,9 +10,21 @@
 // blocking: start_move() arms a move, poll() emits the edges that have
 // come due.  poll() must be called often from the main loop -- the pulse
 // rate it can sustain is bounded by how often it runs, hence kMaxPps.
+// Each poll emits at most one edge. Half-periods round up to microseconds;
+// delays stretch the move, never compress pulses to catch up. late() latches
+// when polling falls more than four half-periods behind.
+//
+// There is no acceleration ramp.  Every move starts at its full rate, so
+// any pps above the motor's pull-in rate stalls on the first step; that
+// looks like a mechanical fault but is a commanding error.
 //
 // Microstepping is set by MS1/MS2 pin strapping only; the TMC2209 UART
-// interface is not used.
+// interface is not used.  Note that enabling UART would take MS1/MS2 over
+// as the slave address pins, so microstepping would have to move to
+// CHOPCONF.MRES and set_microsteps() would collide with addressing.
+//
+// The driver comes up disabled (EN high): call enable(true) before the
+// first move.
 //
 // Direction convention: positive step counts turn counter-clockwise,
 // negative turn clockwise.  Config::dir_level_positive is the DIR pin
@@ -22,7 +35,9 @@ namespace drivers {
 
 class TMC2209 {
 public:
-    // MS2:MS1 encoding per the TMC2209 datasheet.
+    // MS2:MS1 encoding per the TMC2209 datasheet.  The table is not
+    // monotonic in step count; these values are the pin strapping, not an
+    // ordering anyone chose.
     enum class Microsteps : uint8_t {
         x8  = 0,   // MS2=0 MS1=0
         x32 = 1,   // MS2=0 MS1=1
@@ -54,8 +69,14 @@ public:
     TMC2209& operator=(const TMC2209&) = delete;
 
     // --- Configuration ---
-    void enable(bool on);                  // EN is active low; on = driving
-    void set_microsteps(Microsteps ms);
+    // EN is active low; on = coils energized.  enable(false) cancels any
+    // running move: counting pulses into a de-energized motor would make
+    // the step counters lie.
+    void enable(bool on);
+
+    // Rejected (returns false) while a move is running: MS1/MS2 are
+    // sampled continuously and changing them mid-move jumps the position.
+    bool set_microsteps(Microsteps ms);
     Microsteps microsteps() const;
 
     // Map a microstep count (8/16/32/64) onto the pin encoding.
@@ -64,39 +85,58 @@ public:
     // --- Motion ---
     // steps is signed (+ = CCW) and must be nonzero with |steps| <=
     // kMaxSteps; pps must be 1..kMaxPps.  Returns false (and does nothing)
-    // when a move is already running or an argument is out of range.
+    // when disabled, a move is already running, or an argument is out of range.
     bool start_move(int32_t steps, uint32_t pps);
 
-    // Cancel the running move; returns the signed steps completed so far.
+    // Cancel the running move; returns the signed steps it had completed,
+    // or 0 when nothing was running.  Use completed_steps() to ask how far
+    // an already-finished move got.
     int32_t abort();
 
-    // Emit every step edge whose deadline has passed.  Returns true on the
-    // call that retires the move, after which commanded_steps() holds what
-    // was asked for.  Call as often as possible from the main loop.
+    // Emit at most one due edge. Returns true on the
+    // call that retires the move, after which commanded_steps() and
+    // completed_steps() both hold what was asked for.  Call as often as
+    // possible from the main loop.
     bool poll();
 
     // --- Status ---
     bool     busy() const;
     int32_t  remaining_steps() const;  // signed, 0 when idle
-    int32_t  completed_steps() const;  // signed, 0 when idle
+    int32_t  completed_steps() const;  // signed, holds after abort/finish
     int32_t  commanded_steps() const;  // signed steps of the last move
     uint32_t pps() const;              // 0 when idle
-    bool     diag() const;             // DIAG level, false if not wired
+
+    // Sticky: poll() fell more than four half-periods behind.
+    // No pulses were dropped, but the move ran long.
+    bool late() const;
+    void clear_late();
+
+    // DIAG level now, and sticky since the last clear_diag().  The latched
+    // form remembers highs observed by poll(); pulses entirely between
+    // calls can still be missed. Both read false when
+    // pin_diag is -1.
+    bool diag() const;
+    bool diag_latched() const;
+    void clear_diag();
 
 private:
-    void     apply_microsteps();
-    int32_t  signed_of(uint32_t magnitude) const;
-    uint32_t remaining_mag() const;
+    void            apply_microsteps();
+    int32_t         signed_of(uint32_t magnitude) const;
+    uint32_t        remaining_mag() const;
 
     Config          m_cfg;
+    bool            m_enabled;
     bool            m_active;
     bool            m_level;            // current STEP pin level
     bool            m_positive;         // true = CCW
     uint32_t        m_magnitude;        // commanded |steps|
     uint32_t        m_half_pulses_left; // two per full step pulse
     uint32_t        m_pps;
-    uint32_t        m_half_period_us;
+    uint32_t        m_half_period_us;  // rounded up; actual spacing may be longer
     absolute_time_t m_next_edge;
+    uint32_t        m_late_limit_us;    // lateness that sets late()
+    bool            m_late;
+    bool            m_diag_latched;
 };
 
 }  // namespace drivers
