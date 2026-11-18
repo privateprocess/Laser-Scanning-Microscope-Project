@@ -1,448 +1,240 @@
-# Serial command protocol (version 1)
+# Serial protocol (version 1) and Python client
 
-The firmware uses USB CDC serial, ASCII text, one command per line. The Python
-client is `python/microscope.py`. Command names and origin names are uppercase.
-Spaces/tabs separate fields. LF, CR, and CRLF terminate commands. Empty lines
-are ignored. Maximum command length is 255 bytes, excluding the terminator.
-Malformed/overlong lines are discarded through their terminator, so a suffix
-cannot accidentally execute as another command. NaN/Inf and trailing arguments
-are rejected. Decimal and scientific notation are accepted.
+USB CDC serial, ASCII, one command per line. Fields are separated by spaces or
+tabs. Commands are terminated by LF, CR or CRLF.
 
-## Axes and units
+- Command and origin names are uppercase. Numbers accept decimal or scientific
+  notation. NaN, Inf and extra arguments are rejected.
+- Lines can be at most 255 bytes. Overlong lines, or lines containing control
+  characters, are discarded in full and answered with `ERR LINE`.
+- `READY 1` is sent when the host opens the port. Nothing moves at startup.
 
-| Axis | Hardware | Manual coordinates |
-| --- | --- | --- |
-| X | TMC2209 slow stepper | **Relative displacement**, microns |
-| Y | MCP4922 channel A, fast axis | **Absolute position**, microns |
-| Z | MCP4922 channel B, fine axis | **Absolute position**, microns |
+## How commands run
 
-Y tracking and Z focus use independent DAC calibrations:
+**Immediate commands** (`PING`, `STATUS`, `STOP`, `TIMING`, `FETCH`) reply at once.
 
-| DAC code | Y tracking | Z focus (positive up) |
-| ---: | ---: | ---: |
-| 0 | -500 um | 0 um (arbitrary reference) |
-| 4095 | +500 um | -1000 um (approximately 1 mm down) |
+**Hardware commands** (`X`, `Y`, `Z`, `MOVE`, `ADC`, `SCAN`) reply `OK <cmd>`
+when accepted. They run on core 1 and always finish with
+`DONE <cmd> <status> ...`, even when they fail or are cancelled. Only one job
+runs at a time. A second hardware command, or one sent during a FETCH, gets
+`ERR BUSY`; nothing is queued. `PING`, `STATUS` and `STOP` still work during a job.
 
-The Z endpoint assumption is total travel, not +/-1 mm. Increasing the DAC code
-moves the head down; `Z -500` targets roughly halfway down. These endpoint values
-can be adjusted independently in `src/microscope_config.h` using `calibration.dac_y` and
-`calibration.dac_z`. Both use the same generic `DacCalibration` type:
-`zero_scale_um` is position at code 0, and `full_scale_um` is position at code
-4095. These describe DAC endpoints, not actuator type or minimum/maximum
-position, so reversed polarity is represented directly. Equal or nonfinite Z endpoints
-mark it uncalibrated: Z and MOVE fail with status 2, while Y/ADC/scanning remain
-available. The ADC distance calibration is independent of both actuator scales.
-
-X is 500 um/revolution, 200 full steps/revolution; at x8 microstepping,
-one pulse is 0.3125 um. Speeds are microns/second, scan frequency is Hz.
-Positions reported after movement are quantized commands, not encoder readings.
-ADC-derived distance is a separate Z calibration; it is not the DAC Z setting.
-
-## Ownership and execution
-
-`main.cpp` creates one `Scanner` and one `Commands` referencing it. Scanner owns
-one DAC, one ADC, and one `MotionController`; MotionController owns one TMC2209.
-Core 0 processes USB and emits replies. Core 1 executes one pending hardware job.
-The two cores share a mutex-protected job slot and a persistent atomic stop flag.
-
-`OK <command>` means accepted, **not completed**. Every accepted hardware command
-later emits `DONE <command> ...`, including failed/cancelled operations. Send only
-one hardware command at a time and read its DONE before sending another. Busy
-commands are rejected, not queued for later. PING, STATUS, and STOP remain usable
-while a job runs. Scanner additionally rejects concurrent direct API calls.
-
-Startup/USB attachment emits `READY 1`. It causes no movement. On detected USB
-disconnection, pending/running work is cancelled cooperatively without returning
-or parking; the last scan result remains available until another scan starts.
-Do not depend on serial STOP as a hardware emergency stop.
+Closing the port cancels the running job, the same as `STOP`.
 
 ## Commands
 
-### `PING`
+| Command | Replies |
+| --- | --- |
+| `PING` | `PONG 1` (protocol version) |
+| `STATUS` | `STATUS <IDLE\|BUSY\|TRANSFER> <config_status>`, where `config_status` 0 means the base configuration is valid |
+| `STOP` | `OK STOP`, preceded by `ABORT FETCH` if a transfer was in progress |
+| `X <dx_um> <speed_um_s>` | `OK X`, then `DONE X <status> <actual_dx_um>` |
+| `Y <y_um>` | `OK Y`, then `DONE Y <status> <actual_y_um>` |
+| `Z <z_um>` | `OK Z`, then `DONE Z <status> <actual_z_um>` |
+| `MOVE <dx_um> <y_um> <z_um> <x_speed_um_s>` | `OK MOVE`, then `DONE MOVE <status> <dx> <y> <z>` |
+| `ADC` | `OK ADC`, then `DONE ADC <status> <raw_count> <measured_z_um>` |
+| `SCAN ...` | see [SCAN](#scan) |
+| `TIMING` | `TIMING <stage> <budget_us> <elapsed_us> <readings_per_point> <readings_completed>` |
+| `FETCH` | see [FETCH](#fetch) |
 
-Reply: `PONG 1`. The integer identifies this protocol version. No hardware action.
+Rejected commands get one of these replies and no `DONE`: `ERR SYNTAX`,
+`ERR LINE`, `ERR BUSY` or `ERR NO_IMAGE`.
 
-### `STATUS`
+Reported positions are **quantized commanded positions**, not measurements.
+Values from a failed command (status ≠ 0) are not meaningful, except that
+X-motion values still report how far X actually moved.
 
-Reply: `STATUS <state> <configuration_status>`.
+### X: relative stepper move
 
-State is `IDLE`, `BUSY` (queued, running, or completion awaiting publication), or
-`TRANSFER`. Configuration status is a numeric status from the table below;
-zero means base hardware configuration succeeded. It does **not** guarantee that
-scan-specific settling times, travel bounds, and ADC calibration have been set.
-STATUS neither reads hardware nor interrupts an operation.
+Moves X by `dx_um` at a constant `speed_um_s`, with no acceleration ramp, then
+waits `slow_settle_s`. The speed must convert to 1–30000 pulses/s. A move that
+rounds to zero pulses succeeds without moving. `|dx|` is limited to
+`max_slow_travel_um`. That limit applies to each command separately, so repeated
+jogs can add up past it. The motor stays energized afterwards.
 
-### `X <delta_um> <speed_um_s>`
+### Y / Z: absolute DAC position
 
-Relative slow-axis move. Example: `X -10 100` commands -10 um at 100 um/s.
-Replies: `OK X`, then `DONE X <status> <actual_delta_um>`.
+Sets one DAC channel and leaves the other unchanged. Out-of-range targets fail
+with status 3 rather than being clamped. **These commands do not wait for the
+coil to settle.** Wait yourself before you read the ADC.
 
-The driver is enabled automatically for a nonzero move. The command waits for
-movement and configured slow-axis settling before success. X remains energized.
-Cancellation/fault reports the displacement already commanded. A distance that
-rounds to zero pulses is a successful no-op. Speed must convert to 1..30000 pps.
-The configured relative travel bound is enforced before movement, including
-rounding. It is not an absolute stage-travel limit; repeated jogs can accumulate.
+### MOVE: all three axes
 
-### `Y <position_um>` / `Z <position_um>`
+Every target is validated before any output changes. Y and Z latch together on
+LDAC, then X moves (this is not a coordinated path). The command waits until all
+three axes have settled, using `fast_flyback_settle_s`, `fine_settle_s` and
+`slow_settle_s`. If the move is cancelled, the DAC outputs stay where they were
+set, and X reports the distance it actually moved.
 
-Set one absolute DAC position, preserving the other channel's setting.
-Examples: `Y -100`, `Z -25`.
-Replies: `OK Y` / `OK Z`, then `DONE Y <status> <actual_um>` or
-`DONE Z <status> <actual_um>`.
+### ADC: one reading
 
-Success acknowledges the DAC update. It does **not** wait for mechanical settling.
-Allow a measured settling interval before reading ADC for calibration. These
-commands are available without an ADC-to-distance calibration or X travel limit.
-An out-of-range input fails without wrapping/clamping the DAC code. For a failed
-command, the returned numeric value is not a position readback.
+`raw_count` is 0–4095. `measured_z_um` is `nan` if the signal is not calibrated
+(see [calibration](../../README.md#calibration)).
 
-### `MOVE <delta_x_um> <y_um> <z_um> <x_speed_um_s>`
-
-One exclusive command for all three axes, for example `MOVE 10 -100 -25 100`.
-Replies: `OK MOVE`, then
-`DONE MOVE <status> <actual_delta_x_um> <actual_y_um> <actual_z_um>`.
-
-All targets are validated before any output changes. Y/Z use `write_dual()` and
-latch together if LDAC is wired; X then moves at its requested independent speed.
-This is not a synchronized three-axis trajectory. Completion waits for fast-axis
-and slow-axis settling. Configure `fast_flyback_settle_s` for arbitrary Y travel,
-`fine_settle_s` independently for Z focus, and `slow_settle_s` for X. MOVE requires
-all three to be positive and waits for the latest settling deadline. Scans do
-not move Z and therefore do not require its settling time. `fast_settle_s` is
-only for small Y steps within a scan; it does not control MOVE completion.
-If cancelled after DAC updates, those values remain applied; there is no rollback.
-X reports the partial relative displacement. Values not commanded are `nan`.
-The same range/rate/relative-travel checks as individual moves apply.
-
-### `TIMING`
-
-Read the most recent scan's timing diagnostic when idle:
+### SCAN
 
 ```text
-TIMING <stage> <budget_us> <elapsed_us> <readings_per_point> <readings_completed>
+SCAN <x_extent_um> <x_spacing_um> <y_extent_um> <y_spacing_um> <sweep_hz> <x_speed_um_s> <origin> <return> [samples_per_point]
+→ OK SCAN
+→ DONE SCAN <status> <rows> <columns> <samples_acquired> <final_x_um> <motor_late>
 ```
 
-Stages are `none`, `point_start`, `dac_update`, `adc_start`, `adc_read`, and
-`point_end`. `none` means no timing failure was recorded. The budget and elapsed
-time identify the failed check; readings completed refers to the current point,
-including an ADC conversion that finished too late to store. For `adc_read`,
-elapsed time runs from the scheduled sample start through ADC completion, so it
-includes start lateness. This command does not move or sample hardware. It returns
-`ERR BUSY` while a job/transfer is active. No scan yet returns all zeros and `none`.
+- X is the slow axis (the rows). The sign of `x_extent_um` sets the row direction.
+  Y is the fast axis (the columns), and `y_extent_um` must be ≥ 0. A zero extent
+  gives a single row or column.
+- `origin` sets which point of the rectangle sits at the reference position.
+  The X reference is wherever X is when the scan starts. The Y reference is
+  `fast_origin_um` from the firmware config.
 
-Python prints this diagnostic automatically after a scan timing error. At the
-interactive prompt, `timing` retrieves it again; the API is `scope.scan_timing()`.
-If an older firmware reports `ERR SYNTAX`, Python explains that a firmware update
-is required for timing details. These diagnostics do not change DONE/FETCH data.
+  | Origin | X range | Y range |
+  | --- | --- | --- |
+  | `CENTER` | −W/2 … +W/2 | −H/2 … +H/2 |
+  | `BOTTOM_LEFT` | 0 … W | 0 … H |
+  | `BOTTOM_RIGHT` | −W … 0 | 0 … H |
+  | `TOP_LEFT` | 0 … W | −H … 0 |
+  | `TOP_RIGHT` | −W … 0 | −H … 0 |
 
-### `ADC`
+- `return` is `1` to move X back to its starting position after a successful
+  scan, or `0` to stay at the end. X never returns after an error or `STOP`.
+- `samples_per_point` is the number of ADC readings averaged per pixel. The
+  default is 1, and `-1` means as many as fit. It does not change the sweep rate.
+- `sweep_hz` counts active rows per second. X moves, flyback and settling add
+  extra time on top of that.
+- `final_x_um` is X's offset from the scan start when the scan ended, which is 0
+  after a successful return. `motor_late` is 1 if the step timing slipped.
 
-Read the configured MCP3208 input once, without moving anything.
-Replies: `OK ADC`, then `DONE ADC <status> <raw_count> <measured_z_um>`.
+The image stays on the Pico until the next `SCAN` starts. Each new `SCAN` frees
+the previous image first, even if the new one then fails. Scan geometry and
+timing are covered in [scan/README.md](../scan/README.md).
 
-Raw count is 0..4095. Measured Z is `offset + raw_count * slope`, or `nan` when
-`slope == 0` (not calibrated). Trust values only on status 0. A typical manual
-calibration sequence is `Z <position>`, wait for measured mechanical settling,
-then `ADC`; record the known displacement and raw ADC count. This firmware does
-not fit or apply a calibration automatically. Set measured calibration in
-`src/microscope_config.h` and rebuild when ready. Its current slope of 1.0 is a placeholder,
-not evidence of a measured micron scale; use 0.0 to mark an uncalibrated sensor.
+### FETCH
 
-### `SCAN <x_extent_um> <x_spacing_um> <y_extent_um> <y_spacing_um> <sweep_hz> <x_speed_um_s> <origin> <return> [samples_per_point]`
-
-Example: `SCAN 25 2.5 100 5 5 100 CENTER 1`.
-
-The optional final integer is the ADC reading count averaged at each point.
-Omitting it means `1`; positive values request exactly that many readings; `-1`
-selects the largest count fitting the settled sampling window and configured IO
-budgets. Zero, other negatives, fractions and values exceeding 2147483647 are
-rejected as syntax errors. A valid count that cannot fit the requested sweep
-timing returns `INVALID_PARAMETERS` before motion. Readings are evenly scheduled
-after settling and before the next DAC change, not taken in a burst. The sweep
-frequency is unchanged. See [sampling timing](../scan/README.md#per-point-averaging)
-for the budget, rounding and runtime deadline checks.
-
-X is the slow row axis; its extent sign selects direction. Y is the fast column
-axis; extent must be nonnegative. Zero extent selects a single point on that
-axis. Spacing is positive. `<origin>` is one of:
-
-| Origin | X extent relative to starting X | Y extent relative to configured fast origin |
-| --- | --- | --- |
-| CENTER | -W/2..+W/2 | -H/2..+H/2 |
-| BOTTOM_LEFT | 0..W | 0..H |
-| BOTTOM_RIGHT | -W..0 | 0..H |
-| TOP_LEFT | 0..W | -H..0 |
-| TOP_RIGHT | -W..0 | -H..0 |
-
-W is `abs(x_extent_um)` and H is `y_extent_um`. Positive X scans left to right;
-negative X scans right to left. `sweep_pattern` in `microscope_config.h` selects
-`Zigzag` (default: increasing Y on the first row, decreasing Y on the next) or
-`Flyback` (every row increases Y, with an unsampled return between rows).
-Zigzag holds Y at the endpoint while X moves/settles, with no inter-row flyback
-delay. It still uses full-span settling for the initial Y positioning.
-This is a firmware setting; the SCAN command syntax is unchanged.
-The origin anchors the requested rectangle, not an image
-relabeling. Y's reference is `Config::fast_origin_um` in absolute DAC coordinates,
-not the last manually commanded Y position. X's reference is the actual commanded
-position at scan entry, including all prior manual moves.
-
-`<return>` must be `0` or `1`. With 1, successful acquisition returns X to its
-scan-entry position and settles before DONE. It does not return to power-on zero.
-Failures/cancellation do not start a return. A return can itself be interrupted.
-Y holds its final code. Z holds its pre-scan code throughout the scan and return.
-
-Replies:
-
-```text
-OK SCAN
-DONE SCAN <status> <rows> <columns> <samples_acquired> <final_x_um> <motor_late>
-```
-
-Rows are X positions; columns are Y positions. `final_x_um` is displacement from
-scan entry, including an interrupted return; it is zero after successful return.
-`motor_late` is 0/1. `sweep_hz` defines active row dwell time, excluding initial
-positioning, X movement, flyback, inter-row settling and return. Within each
-active row, DAC updates, settling and averaged acquisition fit inside each dwell.
-See [scan documentation](../scan/README.md) for quantization and timing details.
-
-The image is retained, not sent during acquisition. A new accepted SCAN frees
-and replaces the old image before allocating another, even if the new request
-fails validation. X/Y/Z/MOVE/ADC leave the retained image intact.
-
-`samples_acquired` counts completed averaged image points, not individual ADC
-readings. Partial averages are discarded on cancellation or timing failure;
-those pixels stay `nan`. DONE/FETCH formats and image memory usage are unchanged.
-
-In Python/IDLE, for a 500 × 500 µm grid with 10 µm spacing at 3 Hz:
-
-```text
-microscope> scan 500 10 500 10 3 50 --samples-per-point 8 --image data/averaged.png
-microscope> scan 500 10 500 10 3 50 --samples-per-point -1 --image data/maximum.png
-```
-
-The API equivalent is `scope.start_scan(..., samples_per_point=8)`. Rebuild and
-flash the updated firmware before using this option with a value other than 1.
-Explicit image paths are relative to the working directory; CSV still defaults
-to the `data` folder beside `microscope.py`.
-
-### `FETCH`
-
-Transfer the retained complete or partial image after SCAN has finished:
+Sends the retained image, whether it is complete or partial:
 
 ```text
 BEGIN <status> <rows> <columns> <samples_acquired> <final_x_um> <motor_late>
-X 0 <microns>
-... one X record per row, ascending index ...
-Y 0 <microns>
-... one Y record per column, ascending index ...
-Z 0 <measured_microns>
-... rows*columns Z records, ascending flat index ...
+X <i> <um>        one per row
+Y <j> <um>        one per column, increasing
+Z <k> <um>        rows*columns records, k = row*columns + column; nan = not acquired
 END
 ```
 
-Flat Z index is `row * columns + column`; `nan` denotes an unacquired sample.
-Columns always follow increasing Y, including reverse zigzag rows. An interrupted
-reverse row may have valid high-index cells following lower-index `nan` cells;
-`samples_acquired` is a count, not the last valid index.
-X/Y coordinates are quantized scan-origin-relative coordinates. Add
-`Config::fast_origin_um` to Y to recover its absolute DAC coordinate. They are not
-physical readbacks. Transfer includes the entire allocated grid, even if partial.
-Geometry/configuration/allocation failures have no fetchable image (`ERR NO_IMAGE`).
+X and Y are relative to the scan origin. Add `fast_origin_um` to Y to get the
+absolute DAC position. Columns always run toward increasing Y, including on
+reversed Zigzag rows. A reversed row that was interrupted can therefore have
+valid pixels after `nan` ones. `STOP` aborts a transfer, and the image can be
+fetched again afterwards. If no image was allocated, the reply is `ERR NO_IMAGE`.
 
-FETCH emits one record per IO iteration and prevents new hardware jobs during
-transfer. STOP cancels transfer, emitting `ABORT FETCH` then `OK STOP`; the image
-remains retained and can be fetched again. There is no acquisition-time streaming
-or chunked scan allocation yet.
+### TIMING
 
-### `STOP`
+Reports why the last scan failed with status 7 (timing overrun). `stage` is
+`none`, `point_start`, `dac_update`, `adc_start`, `adc_read` or `point_end`.
+See [scan/README.md](../scan/README.md#timing). Returns `ERR BUSY` while a job
+or transfer is running.
 
-Reply: `OK STOP` (request acknowledged, not a physical stop confirmation).
+### STOP
 
-Cancels queued/running work, including a scan's return. The job later emits DONE
-with its final status. If the job already completed, status may still be 0. STOP
-is checked between blocking SPI transfers and while waiting/moving; it never
-initiates a return, releases motor coils, or parks the DAC. STOP while idle has
-no persistent effect on the next accepted command. For FETCH, see above.
+Requests cancellation of the running job, including a scan's return move. The
+job then reports `DONE` with status 8 (or 0 if it had already finished). The
+request is checked between SPI transfers and while waiting or stepping. It
+does not de-energize the motor, park the DAC or turn off the laser. **This is
+not an emergency stop.**
 
-## Errors and status values
+## Status values
 
-Immediate errors are `ERR SYNTAX`, `ERR LINE`, `ERR BUSY`, and `ERR NO_IMAGE`.
-They mean the command was not accepted; no DONE follows for that command.
-Accepted commands report validation/runtime failures in DONE:
+| # | Name | Meaning |
+| ---: | --- | --- |
+| 0 | `COMPLETED` | Success |
+| 1 | `BUSY` | Another operation was running |
+| 2 | `INVALID_CONFIGURATION` | Missing or invalid firmware setting for this operation |
+| 3 | `INVALID_PARAMETERS` | Out of range, too fast, or doesn't fit the timing budget |
+| 4 | `RESOLUTION_TOO_FINE` | Spacing smaller than one DAC step or one motor pulse |
+| 5 | `MEMORY_LIMIT` | Image exceeds `max_result_bytes` |
+| 6 | `ALLOCATION_FAILED` | Not enough free RAM |
+| 7 | `TIMING_OVERRUN` | A scan deadline was missed (use `TIMING`) |
+| 8 | `CANCELLED` | `STOP` or disconnect |
+| 9 | `MOTOR_DIAGNOSTIC` | TMC2209 DIAG pin went high |
+| 10 | `MOTOR_REJECTED` | The stepper driver refused the move |
 
-| Value | Meaning |
-| ---: | --- |
-| 0 | Completed |
-| 1 | Busy |
-| 2 | Invalid/missing configuration |
-| 3 | Invalid parameters/range/rate |
-| 4 | Grid spacing below hardware increment |
-| 5 | Result exceeds memory budget |
-| 6 | Allocation failed |
-| 7 | Acquisition timing overrun |
-| 8 | Cancelled |
-| 9 | Motor DIAG observed high |
-| 10 | Motor rejected a move |
+## Python client
 
-The old `GO REL`, `EN`, and `MS` demo commands are not part of this protocol.
-Their unlabelled pulse units and mutable microstepping would conflict with the
-fixed calibration used here. Configure microstepping in `src/microscope_config.h` instead.
+```sh
+python3 -m pip install -r python/requirements.txt
+```
 
-## Python use
+### Interactive prompt
 
-Client defaults live in [python/microscope_config.py](../../python/microscope_config.py):
-interactive port, timeout, output paths and Z sweep defaults. Restart Python
-after editing; explicit command options override these defaults. Hardware
-settings live separately in `src/microscope_config.h` and require rebuild/flash.
-See [the configuration guide](../../CONFIGURATION.md).
-
-### Interactive use in IDLE
-
-Open `python/microscope.py` in IDLE and select **Run → Run Module (F5)**.
-With no command-line arguments, it asks for your serial port and then accepts
-commands on one persistent connection:
+Run `python/microscope.py` with no arguments; this also works with F5 in IDLE.
+Alternatively, pass just the port: `python3 python/microscope.py /dev/ttyACM0`.
 
 ```text
-Serial port (e.g. COM3 or /dev/ttyACM0): COM3
 microscope> ping
-microscope> adc
 microscope> z -25
 microscope> adc
-microscope> scan 25 2.5 100 5 5 100 --output scan.csv --image scan.png
-microscope> help
+microscope> scan 25 2.5 100 5 5 100 --image scan.png
+microscope> scan 500 10 500 10 3 50 --samples-per-point -1 --no-csv --image max.png
+microscope> z-sweep --show
 microscope> help scan
 microscope> quit
 ```
 
-Enter only the text after each prompt. Commands use the same arguments as the
-CLI without repeating the port. Each operation finishes before the next prompt;
-Ctrl-C requests STOP and closes the session while a move or scan is running.
-A timeout or unexpected protocol response also requests STOP and closes the
-session. Commands are never automatically retried. `quit`/`exit` closes the port.
-Quote output filenames containing spaces; forward slashes work in Windows paths.
+Commands are `ping`, `status`, `timing`, `stop`, `adc`, `x`, `y`, `z`, `move`,
+`scan` and `z-sweep`. Each one finishes before the next prompt appears. Ctrl-C,
+a timeout or an unexpected reply sends `STOP` and closes the session. Commands
+are never retried automatically.
 
-You can also start the prompt from a terminal with
-`python3 python/microscope.py /dev/ttyACM0`, or from the Python shell:
+`scan` options:
 
-```python
-from microscope import interactive
-interactive("COM3", timeout=120)
-```
+- `--origin`
+- `--no-return`
+- `--samples-per-point N`
+- `--output file.csv`: defaults to `python/data/scan.csv`
+- `--no-csv`
+- `--image file.png`: also saves a grayscale plot (any Matplotlib format)
 
-### Command-line and API use
+The client fetches the image automatically. After a timing overrun it prints
+the `TIMING` diagnostic.
 
-Install the client dependencies into your Python environment:
+`z-sweep` steps Z from `--start` to `--end` and back. At each point it waits
+`--settle` seconds, then reads the raw ADC. It saves a plot of the outward and
+return traces, which shows any hysteresis. The defaults are in
+`microscope_config.py`. If a step fails, the sweep stops where it is and does
+not return to the start.
+
+Default output paths are relative to `microscope.py`. Paths you type are
+relative to the current directory, and missing folders are created.
+
+### One-shot command line
 
 ```sh
-python3 -m pip install -r python/requirements.txt
-python3 python/microscope.py /dev/ttyACM0 ping
 python3 python/microscope.py /dev/ttyACM0 x -10 100
-python3 python/microscope.py /dev/ttyACM0 y -100
-python3 python/microscope.py /dev/ttyACM0 z -25
-python3 python/microscope.py /dev/ttyACM0 move 10 -100 25 100
-python3 python/microscope.py /dev/ttyACM0 adc
-python3 python/microscope.py /dev/ttyACM0 scan 25 2.5 100 5 5 100 --origin CENTER --output scan.csv --image scan.png
+python3 python/microscope.py /dev/ttyACM0 scan 25 2.5 100 5 5 100 --image scan.png
 ```
 
-Replace the port with your device (e.g. COM3 on Windows). The native USB CDC client opens at
-115200 as a compatibility setting; USB transfers are not limited to UART's
-115200-baud rate. UART stdio is disabled. This does not set SPI clocks. Open the port only from one process.
-For repeated operations, keep one `Microscope` context open. Status 0 is success;
-always inspect the returned status before interpreting other values.
+### API
 
 ```python
-from microscope import Microscope, Status  # python/ on sys.path
+from microscope import Microscope, Status
 import time
 
-with Microscope('/dev/ttyACM0', timeout=120) as scope:
-    status, commanded_z = scope.set_z(-25)
-    if status != Status.COMPLETED:
-        raise RuntimeError(status)
-    time.sleep(0.1)  # example ONLY: replace with your measured Z settling interval
-    status, raw, measured_z = scope.read_adc()
-    print(status, raw, measured_z)
-    scope.start_scan(x_extent_um=25, x_resolution_um=2.5,
-                     y_extent_um=100, y_resolution_um=5,
-                     sweep_hz=5, slow_speed_um_s=100,
-                     origin='CENTER', return_to_origin=True)
+with Microscope('/dev/ttyACM0') as scope:
+    status, z = scope.set_z(-25)
+    time.sleep(0.1)                      # let the focus coil settle
+    status, raw, measured = scope.read_adc()
+
+    scope.start_scan(x_extent_um=25, x_resolution_um=2.5, y_extent_um=100,
+                     y_resolution_um=5, sweep_hz=5, slow_speed_um_s=100,
+                     origin='CENTER', return_to_origin=True, samples_per_point=4)
     info = scope.wait_scan()
-    print(info)
     if info.samples_acquired:
-        image = scope.fetch()
+        image = scope.fetch()            # image.x_um[row], .y_um[col], .z_um[row][col]
         image.save_csv('scan.csv')
         image.save_image('scan.png')
-        # image.x_um[row], image.y_um[column], image.z_um[row][column]
+
+    sweep = scope.sweep_z(points=101, settle_s=0.1)   # .outward / .returning
+    sweep.save_plot('z_sweep.png')
 ```
 
-`--image` optionally saves a Matplotlib grayscale figure alongside the CSV.
-Default command outputs go into `python/data/`, resolved relative to
-`microscope.py` regardless of the working directory: scans use `scan.csv` and
-Z sweeps use `z_sweep.png`. Repeating a command overwrites its default file.
-Explicit `--output`/`--image` paths and API save paths are used as supplied;
-relative paths refer to the current working directory. Missing parent folders
-are created automatically.
-The Python equivalent is `image.save_image(path, dpi=200)`. PNG, PDF, and other
-Matplotlib formats are selected by the filename extension; no GUI is required.
-X is horizontal and Y is vertical, with equal physical scale and coordinates in
-microns. Black represents the lowest measured Z and white the highest, with a
-labelled Z colorbar. Contrast is scaled separately for each image; the CSV retains
-the numeric measurements. Missing samples in partial scans are hatched and the
-title includes the completion status and sample count. Pixel boundaries are
-midpoints between the quantized sample coordinates. An axis with only one sample
-uses a 1 µm display width, which does not imply a measured footprint.
-
-Client methods permit one reader/operation at a time. `stop()` only writes, so a
-second thread can request cancellation while another waits for DONE. Low-level
-`send()` is available for custom tools; do not mix raw asynchronous replies with
-high-level methods unless you consume those replies yourself. Timeouts never
-retry a motion command automatically; inspect STOP/STATUS before continuing.
-CLI timeout/Ctrl-C sends STOP before closing the port. Scan CSV includes X/Y/Z
-micron columns, including NaNs from partial images; metadata is printed separately.
-
-The client uses [pySerial](https://pyserial.readthedocs.io/en/latest/pyserial_api.html)
-with finite read/write timeouts and retains partial serial lines across reads.
-Blank or whitespace-only response lines are ignored without resetting the
-operation's timeout. Unexpected nonempty replies still raise a protocol error;
-no command is resent automatically.
-
-### Z response sweep (Python command)
-
-At the interactive prompt, run:
-
-```text
-microscope> z-sweep --show
-```
-
-This uses the existing firmware `Z` and `ADC` commands to move from 0 µm to
--1000 µm and back to 0, taking 101 samples per leg. It waits 0.1 seconds after
-each DAC command before sampling, including at the initial position. This delay
-is a trial value; adjust it to the actuator's measured settling time. Both legs
-include their endpoints, so the turnaround position is sampled twice.
-
-The result is saved as `python/data/z_sweep.png`; `--show` also opens a Matplotlib window
-(close it to resume the command prompt). The plot separates outward and return
-traces, showing raw ADC counts against the DAC-quantized commanded Z position
-in microns. It does not require ADC distance calibration or assume an ADC
-reference voltage. The distance remains based on the approximate DAC calibration,
-not independently measured displacement.
-
-```text
-microscope> z-sweep --start 0 --end -1000 --points 201 --settle 0.2 --output response.png --show
-```
-
-The default endpoints match the assumed full Z range in `src/microscope_config.h`; if that
-calibration changes, specify matching endpoints here because the current protocol
-cannot query them. The first move goes directly to `--start`. On successful
-completion it returns to `--start`, not the position before the command. A failed
-move/read stops the sequence. Ctrl-C/timeout uses the session's STOP handling;
-there is no automatic return after interruption.
-
-Terminal usage: `python3 python/microscope.py COM3 z-sweep --show`.
-API usage returns both traces for further analysis:
-
-```python
-result = scope.sweep_z(points=101, settle_s=0.1)
-result.save_plot('z_sweep.png', show=True)
-# result.outward / result.returning: lists of (commanded_z_um, raw_adc_count)
-```
+Every method returns the firmware status first, so check it. Only one thread
+should read replies at a time. `scope.stop()` only writes, so you can call it
+from another thread while a different thread waits for `DONE`.

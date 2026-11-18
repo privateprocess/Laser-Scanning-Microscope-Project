@@ -19,8 +19,6 @@ import threading
 import time
 
 import microscope_config as settings
-from microscope_config import DATA_DIR
-
 
 
 class Status(IntEnum):
@@ -99,8 +97,8 @@ class ScanInfo:
     def parse(cls, fields: list[str]) -> ScanInfo:
         if len(fields) != 6 or fields[5] not in ("0", "1"):
             raise ProtocolError("Invalid scan metadata")
-        info = cls(Status(int(fields[0])), int(fields[1]), int(fields[2]),
-                   int(fields[3]), float(fields[4]), fields[5] == "1")
+        info = cls(_status(fields[0]), _parse(int, fields[1]), _parse(int, fields[2]),
+                   _parse(int, fields[3]), _parse(float, fields[4]), fields[5] == "1")
         if (info.rows < 0 or info.columns < 0 or info.samples_acquired < 0
                 or info.samples_acquired > info.rows * info.columns
                 or not math.isfinite(info.final_x_um)):
@@ -171,6 +169,18 @@ class Image:
                        f"({self.info.samples_acquired}/{z.size} samples)")
         figure.colorbar(mesh, ax=axes, label="Measured Z (µm)")
         figure.savefig(path, dpi=dpi)
+
+
+def _parse(convert, text: str):
+    """Convert one reply field; malformed firmware output is a ProtocolError."""
+    try:
+        return convert(text)
+    except ValueError as error:
+        raise ProtocolError(f"Malformed reply field {text!r}") from error
+
+
+def _status(text: str) -> Status:
+    return _parse(lambda value: Status(int(value)), text)
 
 
 def _number(value: float) -> str:
@@ -256,7 +266,7 @@ class Microscope:
         fields = self._expect("STATUS", time.monotonic() + self.timeout)
         if len(fields) != 2 or fields[0] not in ("IDLE", "BUSY", "TRANSFER"):
             raise ProtocolError("Invalid STATUS response")
-        return fields[0], Status(int(fields[1]))
+        return fields[0], _status(fields[1])
 
     def scan_timing(self) -> ScanTiming:
         """Read the retained scan's timing diagnostic after its DONE response."""
@@ -265,10 +275,7 @@ class Microscope:
         stages = {"none", "point_start", "dac_update", "adc_start", "adc_read", "point_end"}
         if len(fields) != 5 or fields[0] not in stages:
             raise ProtocolError("Invalid TIMING response")
-        try:
-            values = [int(value) for value in fields[1:]]
-        except ValueError as error:
-            raise ProtocolError("Invalid TIMING values") from error
+        values = [_parse(int, value) for value in fields[1:]]
         if any(value < 0 for value in values) or values[3] > values[2]:
             raise ProtocolError("Invalid TIMING values")
         return ScanTiming(fields[0], *values)
@@ -287,14 +294,14 @@ class Microscope:
         fields = self._action(f"X {_number(distance_um)} {_number(speed_um_s)}", "X")
         if len(fields) != 2:
             raise ProtocolError("Invalid X result")
-        return Status(int(fields[0])), float(fields[1])
+        return _status(fields[0]), _parse(float, fields[1])
 
     def set_y(self, position_um: float) -> tuple[Status, float]:
         """Absolute DAC-A position; caller must allow mechanical settling."""
         fields = self._action(f"Y {_number(position_um)}", "Y")
         if len(fields) != 2:
             raise ProtocolError("Invalid Y result")
-        return Status(int(fields[0])), float(fields[1])
+        return _status(fields[0]), _parse(float, fields[1])
 
     def move(self, dx_um: float, y_um: float, z_um: float,
              speed_um_s: float) -> tuple[Status, float, float, float]:
@@ -303,21 +310,22 @@ class Microscope:
         fields = self._action("MOVE " + values, "MOVE")
         if len(fields) != 4:
             raise ProtocolError("Invalid MOVE result")
-        return Status(int(fields[0])), float(fields[1]), float(fields[2]), float(fields[3])
+        return (_status(fields[0]), _parse(float, fields[1]), _parse(float, fields[2]),
+                _parse(float, fields[3]))
 
     def set_z(self, position_um: float) -> tuple[Status, float]:
         """Absolute DAC-B position; caller must allow mechanical settling."""
         fields = self._action(f"Z {_number(position_um)}", "Z")
         if len(fields) != 2:
             raise ProtocolError("Invalid Z result")
-        return Status(int(fields[0])), float(fields[1])
+        return _status(fields[0]), _parse(float, fields[1])
 
     def read_adc(self) -> tuple[Status, int, float]:
         """Return status, raw 12-bit count, calibrated Z (NaN if uncalibrated)."""
         fields = self._action("ADC", "ADC")
-        if len(fields) != 3 or not 0 <= int(fields[1]) <= 4095:
+        if len(fields) != 3 or not 0 <= _parse(int, fields[1]) <= 4095:
             raise ProtocolError("Invalid ADC result")
-        return Status(int(fields[0])), int(fields[1]), float(fields[2])
+        return _status(fields[0]), int(fields[1]), _parse(float, fields[2])
 
     def sweep_z(self, *, start_um: float = settings.Z_SWEEP_START_UM,
                 end_um: float = settings.Z_SWEEP_END_UM,
@@ -392,9 +400,9 @@ class Microscope:
             values = []
             for i in range(size):
                 fields = self._expect(tag, deadline)
-                if len(fields) != 2 or int(fields[0]) != i:
+                if len(fields) != 2 or _parse(int, fields[0]) != i:
                     raise ProtocolError("Missing or out-of-order image coordinate")
-                value = float(fields[1])
+                value = _parse(float, fields[1])
                 if math.isinf(value) or (tag != "Z" and not math.isfinite(value)):
                     raise ProtocolError("Invalid image coordinate")
                 values.append(value)
@@ -446,6 +454,7 @@ def _parser(*, interactive: bool = False):
                       help="ADC readings averaged per point; -1 = maximum fitting the dwell (default: %(default)s)")
     scan.add_argument("--output", type=Path, default=settings.SCAN_CSV,
                       help="CSV path (default: %(default)s)")
+    scan.add_argument("--no-csv", action="store_true", help="Do not save a CSV file")
     scan.add_argument("--image", type=Path,
                       help="Also save a grayscale figure, e.g. scan.png")
     return parser
@@ -478,18 +487,14 @@ def _execute(scope: Microscope, args) -> None:
         info = scope.wait_scan()
         print(info)
         if info.status == Status.TIMING_OVERRUN:
-            try:
-                print(scope.scan_timing())
-            except ProtocolError as error:
-                if str(error) != "ERR SYNTAX":
-                    raise
-                print("Timing details require the updated firmware.")
+            print(scope.scan_timing())
         if info.samples_acquired:
             image = scope.fetch()
             if image.info != info:
                 raise ProtocolError("Fetched image does not match completed scan")
-            image.save_csv(args.output)
-            print(f"Saved {args.output}")
+            if not args.no_csv:
+                image.save_csv(args.output)
+                print(f"Saved {args.output}")
             if args.image is not None:
                 image.save_image(args.image)
                 print(f"Saved {args.image}")

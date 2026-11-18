@@ -14,7 +14,8 @@
  * values too, so DONE echoes what you commanded.
  *
  * This file is the command layer only; pin handling and pulse generation
- * live in drivers/TMC2209.
+ * live in drivers/TMC2209, and the wiring comes from microscope_config.h.
+ * Step counts here are raw driver pulses, not microns.
  */
 
 #include <errno.h>
@@ -27,33 +28,11 @@
 #include "pico/stdio_usb.h"
 
 #include "drivers/TMC2209.h"
-
-#define STEP_PIN   2
-#define DIR_PIN    3
-#define EN_PIN     4
-#define DIAG_PIN   5
-#define MS1_PIN    6
-#define MS2_PIN    7
+#include "microscope_config.h"
 
 #define LINE_MAX   64
 
-/* Positive step counts turn counter-clockwise.  DIR_LEVEL_POSITIVE is the
- * DIR pin level that produces CCW rotation; if the motor turns the wrong
- * way, flip this one value. */
-#define DIR_LEVEL_POSITIVE  0
-
 using drivers::TMC2209;
-
-static const TMC2209::Config MOTOR_CONFIG = {
-    .pin_step           = STEP_PIN,
-    .pin_dir            = DIR_PIN,
-    .pin_en             = EN_PIN,
-    .pin_ms1            = MS1_PIN,
-    .pin_ms2            = MS2_PIN,
-    .pin_diag           = DIAG_PIN,
-    .dir_level_positive = DIR_LEVEL_POSITIVE,
-    .microsteps         = TMC2209::Microsteps::x8,
-};
 
 /* ------------------------------------------------------------------ */
 /* Parsing helpers                                                    */
@@ -189,7 +168,7 @@ int main(void)
 {
     stdio_init_all();
 
-    TMC2209 motor(MOTOR_CONFIG);
+    TMC2209 motor(microscope::scanner_config().motor);
     motor.enable(true);         /* the driver constructs de-energized */
 
     while (!stdio_usb_connected()) {
@@ -199,6 +178,7 @@ int main(void)
 
     char line[LINE_MAX];
     int  len = 0;
+    bool discard = false;   /* rest of an overlong line is being dropped */
 
     while (true) {
         /* Drain buffered input and assemble whole lines.  getchar_timeout_us(0)
@@ -207,16 +187,20 @@ int main(void)
         int c;
         while ((c = getchar_timeout_us(0)) != PICO_ERROR_TIMEOUT) {
             if (c == '\n' || c == '\r') {
-                if (len > 0) {
+                if (discard) {
+                    printf("ERR line too long\n");
+                } else if (len > 0) {
                     line[len] = '\0';
                     handle_command(motor, line);
-                    len = 0;
                 }
+                len = 0;
+                discard = false;
+            } else if (discard) {
+                /* drop the tail so it cannot run as a command of its own */
             } else if (len < LINE_MAX - 1) {
                 line[len++] = (char)c;
             } else {
-                len = 0;                      /* overlong line: discard */
-                printf("ERR line too long\n");
+                discard = true;
             }
             motor_poll(motor);  /* keep pulses on schedule during input bursts */
         }

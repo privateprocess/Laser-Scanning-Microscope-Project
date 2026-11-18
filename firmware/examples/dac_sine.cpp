@@ -13,8 +13,7 @@
  * microsecond apart and the circle would come out faintly staircased.
  *
  * Free-running: there is no command interface.  Change the waveform with
- * the constants below and reflash.  The previous serial TMC2209 firmware
- * is archived beside this file as main-tmc2209-serial.cpp.
+ * the constants below and reflash.  Wiring comes from microscope_config.h.
  */
 
 #include <math.h>
@@ -25,16 +24,9 @@
 #include "pico/stdio_usb.h"
 
 #include "drivers/MCP4922.h"
+#include "microscope_config.h"
 
 using drivers::MCP4922;
-
-/* ---- Wiring -------------------------------------------------------- */
-
-#define DAC_SPI       spi0
-#define DAC_PIN_SCK   2
-#define DAC_PIN_MOSI  3        /* SDI on the DAC */
-#define DAC_PIN_CS    5
-#define DAC_PIN_LDAC  6        /* -1 if the board ties LDAC low instead */
 
 /* ---- Waveform ------------------------------------------------------ */
 
@@ -116,18 +108,8 @@ int main(void)
 {
     stdio_init_all();
 
-    MCP4922 dac({
-        .spi       = DAC_SPI,
-        .pin_sck   = DAC_PIN_SCK,
-        .pin_mosi  = DAC_PIN_MOSI,
-        .pin_cs    = DAC_PIN_CS,
-        .pin_ldac  = DAC_PIN_LDAC,
-        .baudrate  = MCP4922::kMaxBaudrate,
-        /* x1 spans 0..VREF.  Switch to x2 for 0..2*VREF, but only if the
-         * supply can carry it -- past VDD the output just clips. */
-        .gain      = MCP4922::Gain::x1,
-        .buffering = MCP4922::Buffering::Buffered,
-    });
+    /* Same wiring, gain and buffering as the microscope firmware. */
+    MCP4922 dac(microscope::scanner_config().dac);
 
     build_wave_tables();
 

@@ -1,47 +1,42 @@
-# Add executable. Default name is the project name, version 0.1
+# Hardware drivers, shared by the firmware and the bring-up examples. An
+# INTERFACE library (Pico SDK style): its sources compile into each executable.
+set(MICROSCOPE_DRIVER_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/drivers/MCP3208.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/drivers/MCP4922.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/drivers/TMC2209.cpp
+)
+add_library(microscope_drivers INTERFACE)
+target_sources(microscope_drivers INTERFACE ${MICROSCOPE_DRIVER_SOURCES})
+target_include_directories(microscope_drivers INTERFACE ${CMAKE_CURRENT_LIST_DIR})
+target_link_libraries(microscope_drivers INTERFACE pico_stdlib hardware_spi hardware_gpio)
+# Our warnings apply to our sources only; the SDK sources are not -Wpedantic clean.
+set_source_files_properties(${MICROSCOPE_DRIVER_SOURCES}
+    PROPERTIES COMPILE_OPTIONS "${MICROSCOPE_WARNINGS}")
+
+# Main microscope firmware.
 add_executable(firmware
     main.cpp
+    io/commands.cpp
+    motion/conversions.cpp
+    motion/motion_controller.cpp
+    scan/scan.cpp
 )
-# Each subdirectory adds its own sources to the firmware target.
-add_subdirectory(drivers)
-add_subdirectory(io)
-add_subdirectory(motion)
-add_subdirectory(scan)
+target_link_libraries(firmware PRIVATE microscope_drivers pico_multicore pico_sync)
+set_source_files_properties(main.cpp io/commands.cpp motion/conversions.cpp
+    motion/motion_controller.cpp scan/scan.cpp PROPERTIES COMPILE_OPTIONS "${MICROSCOPE_WARNINGS}")
 
 pico_set_program_name(firmware "firmware")
 pico_set_program_version(firmware "0.1")
 
-# Emit firmware.elf/.uf2/.bin/.hex into build/ rather than build/src/, which is
-# where the Pico VS Code extension looks for the debug target.
-# (pico_add_uf2_output keys off ARCHIVE_OUTPUT_DIRECTORY, not RUNTIME_.)
+# USB CDC stdio only.
+pico_enable_stdio_uart(firmware 0)
+pico_enable_stdio_usb(firmware 1)
+
+# Emit firmware.elf/.uf2 into build/ rather than build/src/: the Pico VS Code
+# extension looks there for the debug target. (pico_add_uf2_output follows
+# ARCHIVE_OUTPUT_DIRECTORY, not RUNTIME_OUTPUT_DIRECTORY.)
 set_target_properties(firmware PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
     ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
 )
-
-# Generate PIO header
-pico_generate_pio_header(firmware ${CMAKE_CURRENT_LIST_DIR}/blink.pio)
-
-# Modify the below lines to enable/disable output over UART/USB
-pico_enable_stdio_uart(firmware 0)
-pico_enable_stdio_usb(firmware 1)
-
-# Add the standard library to the build
-target_link_libraries(firmware
-    pico_stdlib           # stdio, sleep, time utilities
-    pico_multicore        # multicore_launch_core1, FIFO
-    hardware_spi          # spi_init, spi_write_blocking, …
-    hardware_dma          # dma_claim_unused_channel, dma_channel_configure, …
-    hardware_irq          # irq_set_exclusive_handler
-    hardware_timer        # add_repeating_timer_us
-    hardware_clocks       # clock_get_hz
-    hardware_gpio         # gpio_set_function, gpio_put, …
-    m                     # libm
-)
-
-# Add the standard include files to the build
-target_include_directories(firmware PRIVATE
-    ${CMAKE_CURRENT_LIST_DIR}
-)
-
 pico_add_extra_outputs(firmware)

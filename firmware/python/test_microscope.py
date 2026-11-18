@@ -139,6 +139,31 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(TimeoutError): scope.move_x(1, 100)
         self.assertEqual(serial.writes, [b'X 1 100\n'])
 
+    def test_malformed_numbers_are_protocol_errors(self):
+        for reply in ['OK X\nDONE X zero 1\n', 'OK X\nDONE X 0 one\n', 'OK X\nDONE X 99 1\n']:
+            scope, _ = self.client(reply)
+            with self.assertRaises(ProtocolError):
+                scope.move_x(1, 100)
+        scope, _ = self.client('OK ADC\nDONE ADC 0 x nan\n')
+        with self.assertRaises(ProtocolError):
+            scope.read_adc()
+        scope, _ = self.client('BEGIN 0 1 1 1 0 0\nX zero 0\n')
+        with self.assertRaises(ProtocolError):
+            scope.fetch()
+
+    def test_scan_no_csv(self):
+        transcript = 'OK SCAN\nDONE SCAN 0 1 1 1 0 0\nBEGIN 0 1 1 1 0 0\nX 0 0\nY 0 0\nZ 0 5\nEND\n'
+        with tempfile.TemporaryDirectory() as directory:
+            csv_path = Path(directory) / 'scan.csv'
+            for flags, saved in [([], True), (['--no-csv'], False)]:
+                args = microscope._parser(interactive=True).parse_args(
+                    ['scan', '0', '10', '0', '10', '1', '50', '--output', str(csv_path)] + flags)
+                csv_path.unlink(missing_ok=True)
+                scope, _ = self.client(transcript)
+                with patch('sys.stdout', new_callable=io.StringIO):
+                    microscope._execute(scope, args)
+                self.assertEqual(csv_path.exists(), saved)
+
     def test_bad_sample_count(self):
         scope, _ = self.client('BEGIN 8 1 1 1 0 0\nX 0 0\nY 0 0\nZ 0 nan\nEND\n')
         with self.assertRaises(ProtocolError): scope.fetch()
@@ -176,12 +201,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn('elapsed_us=48', output.getvalue())
         self.assertEqual(serial.writes, [b'SCAN 0 10 0 10 1 50 CENTER 1\n', b'TIMING\n'])
 
-    def test_timing_supports_old_firmware_and_rejects_malformed_reply(self):
-        args = microscope._parser(interactive=True).parse_args('scan 0 10 0 10 1 50'.split())
-        scope, _ = self.client('OK SCAN\nDONE SCAN 7 1 1 0 0 0\nERR SYNTAX\n')
-        with patch('sys.stdout', new_callable=io.StringIO) as output:
-            microscope._execute(scope, args)
-        self.assertIn('updated firmware', output.getvalue())
+    def test_timing_rejects_malformed_reply(self):
         for response in ['TIMING bad 1 2 3 4', 'TIMING adc_read -1 2 3 1',
                          'TIMING adc_read 35 40 3 4', 'TIMING adc_read x 40 3 1']:
             scope, _ = self.client(response + '\n')
@@ -253,7 +273,7 @@ class InteractiveTests(unittest.TestCase):
                 patch('sys.stdout', new_callable=io.StringIO), \
                 patch('sys.stderr', new_callable=io.StringIO):
             microscope.interactive('COM3')
-        factory.assert_called_once_with('COM3', timeout=120.0)
+        factory.assert_called_once_with('COM3', timeout=microscope.settings.TIMEOUT_S)
         self.assertEqual(transport.writes, [b'PING\n', b'Z -25\n', b'ADC\n'])
         self.assertTrue(transport.closed)
 
