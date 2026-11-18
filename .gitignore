@@ -1,1 +1,6 @@
 kicad/archived/voice_coil_driver_test_redesign/.history
+
+# OS / editor droppings
+.DS_Store
+# KiCad lock files
+*.lck
