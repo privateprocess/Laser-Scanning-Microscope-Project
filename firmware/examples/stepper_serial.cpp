@@ -168,7 +168,7 @@ int main(void)
 {
     stdio_init_all();
 
-    TMC2209 motor(microscope::scanner_config().motor);
+    TMC2209 motor(microscope::scanner_config().stage_x_motor);
     motor.enable(true);         /* the driver constructs de-energized */
 
     while (!stdio_usb_connected()) {

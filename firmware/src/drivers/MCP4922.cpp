@@ -19,9 +19,8 @@ MCP4922::MCP4922(const Config& cfg)
     gpio_set_function(m_cfg.pin_sck,  GPIO_FUNC_SPI);
     gpio_set_function(m_cfg.pin_mosi, GPIO_FUNC_SPI);
 
-    // CS is a plain GPIO rather than the SPI block's own: the DAC latches
-    // on the CS rising edge, and hardware CS does not guarantee one
-    // between back-to-back frames.
+    // CS is a GPIO: the DAC latches on CS rising, which hardware CS doesn't
+    // guarantee between back-to-back frames.
     gpio_init(m_cfg.pin_cs);
     gpio_set_dir(m_cfg.pin_cs, GPIO_OUT);
     gpio_put(m_cfg.pin_cs, 1);
@@ -61,9 +60,7 @@ uint16_t MCP4922::format_command(Channel ch, uint16_t code) const {
 void MCP4922::send(uint16_t cmd) {
     gpio_put(m_cfg.pin_cs, 0);
     spi_write16_blocking(m_cfg.spi, &cmd, 1);
-    // spi_write16_blocking returns once the frame has been received back,
-    // but SCK may still be settling; CS must not rise before it does
-    // (tCHS = 15 ns).
+    // CS must not rise before the last clock edge (tCHS = 15 ns).
     while (spi_is_busy(m_cfg.spi)) {
         tight_loop_contents();
     }

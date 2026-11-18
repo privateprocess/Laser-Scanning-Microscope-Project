@@ -25,17 +25,17 @@ uint32_t Conversions::microstep_count(drivers::TMC2209::Microsteps setting) {
 Conversions::Conversions(const Calibration& calibration, drivers::TMC2209::Microsteps microsteps)
     : m_calibration(calibration), m_um_per_pulse(0) {
     const double pulses_per_rev =
-        static_cast<double>(calibration.motor_full_steps_per_revolution) * microstep_count(microsteps);
-    const double um_per_rev = calibration.slow_um_per_revolution;
+        static_cast<double>(calibration.stage_x_steps_per_revolution) * microstep_count(microsteps);
+    const double um_per_rev = calibration.stage_x_um_per_revolution;
     if (pulses_per_rev > 0 && std::isfinite(um_per_rev) && um_per_rev > 0) {
-        m_um_per_pulse = (calibration.slow_dir ? 1.0 : -1.0) * um_per_rev / pulses_per_rev;
+        m_um_per_pulse = (calibration.stage_x_dir ? 1.0 : -1.0) * um_per_rev / pulses_per_rev;
     }
 }
 
-// ---- DAC (Y and Z) --------------------------------------------------------
+// ---- DAC: tracking and focus coils -----------------------------------------
 
 bool Conversions::dac_endpoints(DacAxis axis, double& at_zero, double& at_full) const {
-    const DacCalibration& dac = axis == DacAxis::Y ? m_calibration.dac_y : m_calibration.dac_z;
+    const DacCalibration& dac = axis == DacAxis::Tracking ? m_calibration.tracking : m_calibration.focus;
     at_zero = dac.zero_scale_um;
     at_full = dac.full_scale_um;
     return std::isfinite(at_zero) && std::isfinite(at_full) && std::isfinite(at_full - at_zero) &&
@@ -69,13 +69,13 @@ double Conversions::dac_um(DacAxis axis, uint16_t code) const {
     return at_zero + (static_cast<double>(code) / drivers::MCP4922::kMaxCode) * (at_full - at_zero);
 }
 
-// ---- Stepper (X) ----------------------------------------------------------
+// ---- Stage X stepper --------------------------------------------------------
 
-bool Conversions::slow_pulses(double displacement, int32_t& pulses) const {
-    if (!std::isfinite(displacement) || m_um_per_pulse == 0.0) {
+bool Conversions::stage_x_pulses(double um, int32_t& pulses) const {
+    if (!std::isfinite(um) || m_um_per_pulse == 0.0) {
         return false;
     }
-    const double rounded = std::round(displacement / m_um_per_pulse);
+    const double rounded = std::round(um / m_um_per_pulse);
     if (!std::isfinite(rounded) || std::abs(rounded) > drivers::TMC2209::kMaxSteps) {
         return false;
     }
@@ -83,11 +83,11 @@ bool Conversions::slow_pulses(double displacement, int32_t& pulses) const {
     return true;
 }
 
-double Conversions::slow_um(int32_t pulses) const {
+double Conversions::stage_x_um(int32_t pulses) const {
     return static_cast<double>(pulses) * m_um_per_pulse;
 }
 
-bool Conversions::slow_rate(double speed, uint32_t& pps) const {
+bool Conversions::stage_x_rate(double speed, uint32_t& pps) const {
     if (!std::isfinite(speed) || speed <= 0 || m_um_per_pulse == 0.0) {
         return false;
     }
@@ -99,19 +99,19 @@ bool Conversions::slow_rate(double speed, uint32_t& pps) const {
     return true;
 }
 
-// ---- ADC (measured signal) ------------------------------------------------
+// ---- ADC signal ---------------------------------------------------------------
 
-bool Conversions::adc_calibrated() const {
-    return std::isfinite(m_calibration.z_um_per_count) && m_calibration.z_um_per_count != 0 &&
-           std::isfinite(m_calibration.z_offset_um);
+bool Conversions::signal_calibrated() const {
+    return std::isfinite(m_calibration.signal_per_count) && m_calibration.signal_per_count != 0 &&
+           std::isfinite(m_calibration.signal_offset);
 }
 
-double Conversions::adc_um(double count) const {
-    if (!adc_calibrated() || !std::isfinite(count) || count < 0 ||
+double Conversions::signal(double count) const {
+    if (!signal_calibrated() || !std::isfinite(count) || count < 0 ||
         count > drivers::MCP3208::kMaxCode) {
         return kNaN;
     }
-    return m_calibration.z_offset_um + count * m_calibration.z_um_per_count;
+    return m_calibration.signal_offset + count * m_calibration.signal_per_count;
 }
 
 }  // namespace motion

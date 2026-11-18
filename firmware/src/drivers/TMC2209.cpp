@@ -94,8 +94,7 @@ bool TMC2209::microsteps_from_count(long count, Microsteps* out) {
 // ---------------------------------------------------------------------------
 
 bool TMC2209::start_move(int32_t steps, uint32_t pps) {
-    // steps < -kMaxSteps would make magnitude * 2 wrap to zero, and the
-    // first decrement of half_pulses_left would then run away.
+    // (steps < -kMaxSteps, i.e. INT32_MIN, would overflow the half-pulse count.)
     if (!m_enabled || m_active || steps == 0 || steps < -kMaxSteps
         || pps == 0 || pps > kMaxPps) {
         return false;
@@ -117,8 +116,7 @@ bool TMC2209::start_move(int32_t steps, uint32_t pps) {
     m_half_period_us   = (500000u + pps - 1u) / pps;
     m_late_limit_us    = kLateHalfPeriods * m_half_period_us;
 
-    // The first edge is a rising one a full half-period out, which is DIR
-    // setup time to spare against the 20 ns the datasheet asks for.
+    // First edge one half-period out: ample DIR setup time (20 ns needed).
     m_next_edge = delayed_by_us(get_absolute_time(), m_half_period_us);
     return true;
 }
@@ -131,8 +129,6 @@ int32_t TMC2209::abort() {
     m_active = false;
     m_level  = false;
     gpio_put(m_cfg.pin_step, 0);
-    // m_half_pulses_left is left where it stopped so completed_steps()
-    // keeps reporting how far the move actually got.
     return done;
 }
 
@@ -152,8 +148,7 @@ bool TMC2209::poll() {
         m_late = true;
     }
 
-    // Emit one edge even when late, then give it its full dwell time.
-    // This avoids both catch-up bursts and endless rescheduling starvation.
+    // Even when late, emit one edge and give it a full half-period.
     m_level = !m_level;
     gpio_put(m_cfg.pin_step, m_level);
     m_next_edge = delayed_by_us(get_absolute_time(), m_half_period_us);
@@ -173,11 +168,8 @@ int32_t TMC2209::signed_of(uint32_t magnitude) const {
 }
 
 uint32_t TMC2209::remaining_mag() const {
-    // Not gated on m_active: the counter holds its final value after a
-    // move finishes (zero) or is aborted (whatever was left), which is
-    // what completed_steps() subtracts from.
-    // A rising edge has already commanded a microstep, even before its
-    // falling edge. Preserve that count if abort() ends a high pulse.
+    // Kept after a move ends, for completed_steps(). Rounding down counts a
+    // step as done once its rising edge has been sent.
     return m_half_pulses_left / 2u;
 }
 

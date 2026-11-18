@@ -4,42 +4,28 @@
 #include "pico/stdlib.h"
 #include "hardware/spi.h"
 
-// Driver for the MCP3208 8-channel 12-bit SAR ADC (DS21298E).
+// MCP3208 8-channel 12-bit SAR ADC (datasheet DS21298E, in resources/).
 //
-// One conversion is a 24-clock full-duplex exchange with CS held low:
-// five leading zeros, a start bit, SGL/DIFF and the three channel select
-// bits go out on DIN, while the device returns a null bit followed by the
-// twelve result bits, MSB first.  Splitting the frame into three bytes
-// this way lands the result in the low four bits of the second byte plus
-// all of the third (Section 6.1, Figure 6-1).
+// One conversion is a 24-clock exchange with CS held low: start bit, mode and
+// channel go out; a null bit and 12 result bits come back (Figure 6-1). The
+// clock must stay within 10 kHz..2 MHz (2 MHz at VDD = 5 V, ~1 MHz at 2.7 V),
+// or the sample capacitor droops before the last bit is read.
 //
-// Reads block for 24 clocks -- about 12 us at 2 MHz.
-//
-// Sampling starts on the fourth rising clock after the start bit, and all
-// twelve bits must be clocked out within 1.2 ms of it or the sample
-// capacitor droops, hence the lower bound on the clock (Section 6.2).
-//
-// The driver owns the SPI instance: it sets 8-bit frames and the baud
-// rate in the constructor and never changes them.  Sharing one instance
-// with the MCP4922 does not work as written -- that driver wants 16-bit
-// frames at 20 MHz, and neither reapplies its settings per transfer.
-//
-// CS idles high, which is also the device's standby state (500 nA), and
-// it has to go high between conversions.
+// The driver configures its SPI instance once (8-bit frames), so it cannot
+// share that instance with the MCP4922 (16-bit frames).
 
 namespace drivers {
 
 class MCP3208 {
 public:
     // Single-ended inputs, valued as the D2:D0 select bits (Table 5-2).
-    // Each is measured against AGND.
     enum class Channel : uint8_t {
         CH0 = 0, CH1 = 1, CH2 = 2, CH3 = 3,
         CH4 = 4, CH5 = 5, CH6 = 6, CH7 = 7,
     };
 
-    // Pseudo-differential pairs, same encoding; the channel named first
-    // is IN+.  IN- has to stay within +/-100 mV of VSS.
+    // Pseudo-differential pairs; the first channel is IN+ (IN- within
+    // +/-100 mV of VSS).
     enum class DiffPair : uint8_t {
         CH0_CH1 = 0, CH1_CH0 = 1,
         CH2_CH3 = 2, CH3_CH2 = 3,
@@ -56,9 +42,7 @@ public:
         uint32_t baudrate;    // clamped to kMinBaudrate..kMaxBaudrate
     };
 
-    // fCLK max is 2 MHz at VDD = 5V; halve this for a 2.7V supply.
-    static constexpr uint32_t kMaxBaudrate = 2000000;
-    // Below this the sample capacitor droops during the conversion.
+    static constexpr uint32_t kMaxBaudrate = 2000000;  // at VDD = 5 V
     static constexpr uint32_t kMinBaudrate = 10000;
     static constexpr uint16_t kMaxCode     = 4095;
 
@@ -67,7 +51,7 @@ public:
     MCP3208(const MCP3208&) = delete;
     MCP3208& operator=(const MCP3208&) = delete;
 
-    // Both return straight binary, 0..kMaxCode: code = 4096 * VIN / VREF.
+    // Blocking; returns 0..kMaxCode = 4096 * VIN / VREF.
     uint16_t read(Channel ch);
     uint16_t read_diff(DiffPair pair);
 

@@ -24,10 +24,8 @@ MCP3208::MCP3208(const Config& cfg)
     gpio_set_function(m_cfg.pin_mosi, GPIO_FUNC_SPI);
     gpio_set_function(m_cfg.pin_miso, GPIO_FUNC_SPI);
 
-    // CS is a plain GPIO: it has to stay low for the whole 24-clock
-    // conversion and go high in between, which hardware CS would not do.
-    // Starting it high also clears the "powered up with CS low" case,
-    // where the device needs one high-to-low edge before it will talk.
+    // CS is a GPIO so it stays low for all 24 clocks (hardware CS toggles
+    // per byte). Starting high gives the falling edge the device needs.
     gpio_init(m_cfg.pin_cs);
     gpio_set_dir(m_cfg.pin_cs, GPIO_OUT);
     gpio_put(m_cfg.pin_cs, 1);

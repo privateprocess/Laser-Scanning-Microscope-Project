@@ -45,7 +45,7 @@ int main() {
             commands.disconnected();
         }
         if (!connected && now_connected) {
-            printf("READY 1\n");
+            printf("READY %d\n", io::kProtocolVersion);
         }
         connected = now_connected;
 

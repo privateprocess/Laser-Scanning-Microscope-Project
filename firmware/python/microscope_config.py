@@ -1,29 +1,26 @@
-"""Python client defaults. Restart the script/IDLE shell after editing.
+"""Python client defaults; restart Python after editing.
 
-Hardware settings live in ../src/microscope_config.h and require rebuilding and
-flashing. This file does not change firmware calibration or motion limits.
-Explicit command-line options/API arguments override these client defaults.
+Firmware settings (calibration, limits, timing) are in ../src/microscope_config.h.
+Command-line options and API arguments override these.
 """
 from pathlib import Path
 
-# None prompts for a port in interactive mode; alternatively set '/dev/ttyACM0'.
-SERIAL_PORT = None
-TIMEOUT_S = 300.0
+SERIAL_PORT = None  # None asks at startup; or e.g. "/dev/ttyACM0" / "COM3"
+TIMEOUT_S = 300.0   # longest wait for one command (a large scan can take minutes)
 
-# Output paths are independent of IDLE's/terminal's working directory.
+# Scratch output, ignored by git. Copy keepers to pictures/finals/.
 DATA_DIR = Path(__file__).resolve().parent / "data"
 SCAN_CSV = DATA_DIR / "scan.csv"
-Z_SWEEP_PLOT = DATA_DIR / "z_sweep.png"
+FOCUS_SWEEP_PLOT = DATA_DIR / "focus_sweep.png"
 PLOT_DPI = 200
 MAX_FETCH_POINTS = 1_000_000
 
 SCAN_ORIGIN = "CENTER"
 SCAN_SAMPLES_PER_POINT = 1
 
-# The protocol cannot query Z calibration. Keep these within the firmware's
-# calibrated range when changing actuators. Settling here is the Python Z sweep
-# pause only; it does not change the firmware's raster/MOVE settling times.
-Z_SWEEP_START_UM = 0.0
-Z_SWEEP_END_UM = -1000.0
-Z_SWEEP_POINTS = 101
-Z_SWEEP_SETTLE_S = 0.1
+# Focus sweep. Keep inside the firmware's focus calibration range (the client
+# can't read it). The settle time is a trial value, not a measured one.
+FOCUS_SWEEP_START_UM = 0.0
+FOCUS_SWEEP_END_UM = -1000.0
+FOCUS_SWEEP_POINTS = 101
+FOCUS_SWEEP_SETTLE_S = 0.1

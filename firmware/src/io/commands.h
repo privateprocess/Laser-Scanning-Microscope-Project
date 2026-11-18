@@ -5,7 +5,9 @@
 
 namespace io {
 
-// Serial command layer (protocol v1, see io/README.md).
+constexpr int kProtocolVersion = 2;
+
+// Serial command layer; see io/README.md for the protocol.
 //
 // One job slot, no queue. Core 0 calls feed()/poll()/disconnected() and does
 // all output; core 1 calls work(), which runs the pending job to completion.
@@ -22,17 +24,20 @@ public:
 
 private:
     enum class State { Idle, Queued, Running, Ready };
-    enum class Kind { X, Y, Z, Move, Adc, Scan };
+    enum class Kind { MoveAbs, MoveRel, Adc, Scan };
     struct Job {
         Kind kind = Kind::Adc;
-        double args[4]{};  // X: distance, speed. Y/Z: position. MOVE: x, y, z, speed.
+        scan::Scanner::Move move{};
         scan::Scanner::Parameters scan{};
     };
 
     void command(char* line);
+    bool parse_move(char** args, unsigned count, scan::Scanner::Move& move);
+    bool parse_scan(char** args, unsigned count, scan::Scanner::Parameters& scan);
     void submit(const Job& job);
     bool job_pending();
     void emit(const char* format, ...);
+    void emit_position(const char* prefix, const scan::Scanner::Position& position);
     void emit_scan_summary(const char* prefix);
     static const char* name(Kind kind);
 
@@ -48,8 +53,7 @@ private:
 
     // Job results: written by core 1 while Running, read by core 0 once Ready.
     scan::Scanner::Status m_status = scan::Scanner::Status::Completed;
-    double m_value = 0;
-    double m_xyz[3]{};
+    scan::Scanner::Position m_position{};
     uint16_t m_raw = 0;
     scan::Scanner::Result m_image;  // retained until the next SCAN
 

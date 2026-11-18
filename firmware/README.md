@@ -3,13 +3,15 @@
 Firmware for a Raspberry Pi Pico 2 that rasters an optical pickup (OPU) over a
 sample and records its signal, plus a Python client that drives it over USB.
 
-| Axis | Hardware | Notes |
+| Axis | Key | Hardware |
 | --- | --- | --- |
-| X (slow) | TMC2209 stepper, STEP/DIR | Relative moves; no homing or limit switches |
-| Y (fast) | MCP4922 channel A → tracking coil | Absolute position, DAC calibrated |
-| Z (focus) | MCP4922 channel B → focus coil | Absolute position, DAC calibrated |
-| Signal | MCP3208 channel 0 | Reported as "measured Z", see [calibration](#calibration) |
+| Stage X | `SX` | TMC2209 stepper, STEP/DIR (absolute, ±6 mm from the power-on position) |
+| Tracking | `T` | MCP4922 channel A → OPU tracking coil |
+| Focus | `F` | MCP4922 channel B → OPU focus coil |
+| Signal | | MCP3208 channel 0 |
 
+Axes are named by actuator (stage X/Y/Z for the stepper stage, tracking/focus
+for the coils) so more stage axes can be added without renaming anything.
 Core 0 handles USB, and core 1 runs the hardware jobs. Nothing moves at power-up.
 
 ## Layout
@@ -63,18 +65,19 @@ range in firmware, change the Z-sweep endpoints in the Python config to match.
 
 ### Calibration
 
-- **DAC (Y, Z)**: `dac_y` and `dac_z` give the position at code 0 and at code
-  4095. Either direction works, but Y must increase with code. Equal endpoints
-  mark an axis as uncalibrated. An uncalibrated Z makes `Z` and `MOVE` fail with
-  status 2. Y is required.
-- **Stepper (X)**: `slow_um_per_revolution` × `motor_full_steps_per_revolution`
-  × microstepping. With 500 µm/rev, 200 steps and x8, one pulse is 0.3125 µm.
-  `slow_dir = false` flips +X for the inverted mounting. The driver's
+- **Tracking / focus**: `calibration.tracking` and `calibration.focus` give the
+  position at DAC code 0 and at code 4095. Either direction works, but tracking
+  must increase with code. Equal endpoints mark an axis uncalibrated. An
+  uncalibrated focus makes focus moves fail with status 2; tracking is required.
+- **Stage X**: `stage_x_um_per_revolution` × `stage_x_steps_per_revolution` ×
+  microstepping. With 500 µm/rev, 200 steps and x8, one pulse is 0.3125 µm.
+  `stage_x_dir = false` flips +X for the inverted mounting. The driver's
   `dir_level_positive` is a separate setting, so flipping both cancels out.
-- **Signal**: `measured_z_um = z_offset_um + raw_count × z_um_per_count`. The
-  current `1.0 / 0.0` is a **placeholder** that reports raw ADC counts. Setting
-  the slope to 0 marks the sensor uncalibrated. That disables scanning, but raw
-  `ADC` reads still work.
+  `stage_x_min_um` / `stage_x_max_um` limit every stage move and scan. The range
+  must contain 0, which is the position at power-up.
+- **Signal**: `signal = signal_offset + raw_count × signal_per_count`. The
+  current `1.0 / 0.0` is a **placeholder** that reports raw ADC counts. A slope
+  of 0 marks the signal uncalibrated: scans are disabled, but `ADC` still works.
 
 ### Timing
 
@@ -82,19 +85,19 @@ All values are in seconds:
 
 | Setting | Used for |
 | --- | --- |
-| `fast_settle_s` | Y step between neighbouring scan points (part of each point's dwell) |
-| `fast_flyback_settle_s` | Y full-span moves: scan start, each Flyback row return, `MOVE` |
-| `fine_settle_s` | Z, in `MOVE` |
-| `slow_settle_s` | X after every move |
+| `tracking_step_settle_s` | tracking step between neighbouring scan points (part of each point's dwell) |
+| `tracking_flyback_settle_s` | full-span tracking moves: scan start, each Flyback row return, `MOVE_*` |
+| `focus_settle_s` | focus, in `MOVE_*` |
+| `stage_x_settle_s` | stage X after every move |
 | `io_margin_s` | software allowance per SPI transfer in a scan (see [scan/README](src/scan/README.md#timing)) |
 
-A setting that is zero disables the operations that need it: scans need all of
-the Y and X settings, and `MOVE` needs Y, Z and X. The single-axis `Y`, `Z` and
-`ADC` commands always work, so you can calibrate before the other values are known.
+For moves, a settling time of 0 means no wait, so you can calibrate before the
+times are measured. Scans require the tracking and stage values to be greater
+than 0.
 
-`sweep_pattern` selects `Flyback`, where every row scans toward +Y, or `Zigzag`,
-where alternate rows reverse. The configuration uses Flyback because Zigzag
-showed direction-dependent offsets (hysteresis) between rows.
+`sweep_pattern` selects `Flyback`, where every row scans toward +tracking, or
+`Zigzag`, where alternate rows reverse. The configuration uses Flyback because
+Zigzag showed direction-dependent offsets (hysteresis) between rows.
 
 ## Hardware notes
 

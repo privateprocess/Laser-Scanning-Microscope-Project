@@ -6,11 +6,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "motion/conversions.h"
+#include <optional>
 
 namespace io {
 
 namespace {
+
+using Scanner = scan::Scanner;
 
 constexpr unsigned kMaxTokens = 12;
 
@@ -34,14 +36,14 @@ bool parse_sample_count(const char* text, int32_t& value) {
     return true;
 }
 
-bool parse_origin(const char* text, scan::Scanner::Origin& value) {
-    using O = scan::Scanner::Origin;
+bool parse_origin(const char* text, Scanner::Origin& value) {
+    using O = Scanner::Origin;
     struct Entry {
         const char* name;
         O value;
     };
     static constexpr Entry kEntries[] = {
-        {"CENTER", O::Center},       {"BOTTOM_LEFT", O::BottomLeft},
+        {"CENTER", O::Center},           {"BOTTOM_LEFT", O::BottomLeft},
         {"BOTTOM_RIGHT", O::BottomRight}, {"TOP_LEFT", O::TopLeft},
         {"TOP_RIGHT", O::TopRight},
     };
@@ -62,9 +64,55 @@ bool parse_flag(const char* text, bool& value) {
     return true;
 }
 
+// One KEY=value argument. `parse` stores the value and returns false if it
+// is malformed; `seen` rejects repeated keys.
+struct Field {
+    const char* key;
+    bool (*parse)(const char* text, void* target);
+    void* target;
+    bool seen = false;
+};
+
+template <typename T, bool (*Parse)(const char*, T&)>
+bool parse_into(const char* text, void* target) {
+    return Parse(text, *static_cast<T*>(target));
+}
+
+bool parse_optional_number(const char* text, void* target) {
+    double value;
+    if (!parse_number(text, value)) {
+        return false;
+    }
+    *static_cast<std::optional<double>*>(target) = value;
+    return true;
+}
+
+// Fill `fields` from KEY=value tokens. Unknown or repeated keys fail.
+template <std::size_t N>
+bool parse_fields(char** args, unsigned count, Field (&fields)[N]) {
+    for (unsigned i = 0; i < count; ++i) {
+        char* equals = std::strchr(args[i], '=');
+        if (!equals) {
+            return false;
+        }
+        *equals = '\0';
+        Field* field = nullptr;
+        for (auto& candidate : fields) {
+            if (std::strcmp(args[i], candidate.key) == 0) {
+                field = &candidate;
+            }
+        }
+        if (!field || field->seen || !field->parse(equals + 1, field->target)) {
+            return false;
+        }
+        field->seen = true;
+    }
+    return true;
+}
+
 }  // namespace
 
-Commands::Commands(scan::Scanner& scanner, Write write, void* context)
+Commands::Commands(Scanner& scanner, Write write, void* context)
     : m_scanner(scanner), m_write(write), m_context(context) {
     mutex_init(&m_mutex);
 }
@@ -78,12 +126,15 @@ void Commands::emit(const char* format, ...) {
     m_write(m_context, text);
 }
 
+void Commands::emit_position(const char* prefix, const Scanner::Position& position) {
+    emit("%s SX=%.17g T=%.17g F=%.17g\n", prefix, position.stage_x_um, position.tracking_um,
+         position.focus_um);
+}
+
 const char* Commands::name(Kind kind) {
     switch (kind) {
-        case Kind::X: return "X";
-        case Kind::Y: return "Y";
-        case Kind::Z: return "Z";
-        case Kind::Move: return "MOVE";
+        case Kind::MoveAbs: return "MOVE_ABS";
+        case Kind::MoveRel: return "MOVE_REL";
         case Kind::Adc: return "ADC";
         case Kind::Scan: return "SCAN";
     }
@@ -117,7 +168,7 @@ void Commands::feed(char byte) {
         return;
     }
     // A bad or overlong line is discarded through its terminator, so that its
-    // tail (e.g. "X 100 10") can never run as a command of its own.
+    // tail can never run as a command of its own.
     const auto c = static_cast<unsigned char>(byte);
     const bool printable = byte == '\t' || (c >= 32 && c <= 126);
     if (!printable || m_length == sizeof(m_line) - 1) {
@@ -125,6 +176,54 @@ void Commands::feed(char byte) {
     } else {
         m_line[m_length++] = byte;
     }
+}
+
+bool Commands::parse_move(char** args, unsigned count, Scanner::Move& move) {
+    std::optional<double> speed;
+    Field fields[] = {
+        {"SX", parse_optional_number, &move.stage_x_um},
+        {"T", parse_optional_number, &move.tracking_um},
+        {"F", parse_optional_number, &move.focus_um},
+        {"SPEED", parse_optional_number, &speed},
+    };
+    if (!parse_fields(args, count, fields)) {
+        return false;
+    }
+    // At least one axis; SPEED goes with (and only with) SX.
+    if (!move.stage_x_um && !move.tracking_um && !move.focus_um) {
+        return false;
+    }
+    if (move.stage_x_um.has_value() != speed.has_value()) {
+        return false;
+    }
+    move.stage_x_speed_um_s = speed.value_or(0.0);
+    return true;
+}
+
+bool Commands::parse_scan(char** args, unsigned count, Scanner::Parameters& scan) {
+    scan.origin = Scanner::Origin::Center;
+    scan.return_to_origin = true;
+    scan.samples_per_point = 1;
+    Field fields[] = {
+        {"SX", parse_into<double, parse_number>, &scan.stage_x_extent_um},
+        {"SX_STEP", parse_into<double, parse_number>, &scan.stage_x_step_um},
+        {"T", parse_into<double, parse_number>, &scan.tracking_extent_um},
+        {"T_STEP", parse_into<double, parse_number>, &scan.tracking_step_um},
+        {"HZ", parse_into<double, parse_number>, &scan.sweep_hz},
+        {"SPEED", parse_into<double, parse_number>, &scan.stage_x_speed_um_s},
+        {"ORIGIN", parse_into<Scanner::Origin, parse_origin>, &scan.origin},
+        {"RETURN", parse_into<bool, parse_flag>, &scan.return_to_origin},
+        {"SAMPLES", parse_into<int32_t, parse_sample_count>, &scan.samples_per_point},
+    };
+    if (!parse_fields(args, count, fields)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < 6; ++i) {  // the first six are required
+        if (!fields[i].seen) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void Commands::command(char* line) {
@@ -153,21 +252,21 @@ void Commands::command(char* line) {
     if (!count) {
         return;
     }
-    const auto is = [&](const char* text, unsigned arguments) {
-        return count == arguments + 1 && std::strcmp(tokens[0], text) == 0;
-    };
+    const auto is = [&](const char* text) { return std::strcmp(tokens[0], text) == 0; };
+    char** args = tokens + 1;
+    const unsigned arg_count = count - 1;
 
-    // ---- Immediate commands (handled on this core) ----
-    if (is("PING", 0)) {
-        emit("PONG 1\n");
+    // ---- Immediate commands (answered on this core) ----
+    if (is("PING") && arg_count == 0) {
+        emit("PONG %d\n", kProtocolVersion);
         return;
     }
-    if (is("STATUS", 0)) {
+    if (is("STATUS") && arg_count == 0) {
         const char* state = m_transfer ? "TRANSFER" : job_pending() ? "BUSY" : "IDLE";
         emit("STATUS %s %u\n", state, static_cast<unsigned>(m_scanner.configuration_status()));
         return;
     }
-    if (is("STOP", 0)) {
+    if (is("STOP") && arg_count == 0) {
         // Stays set until the next job is submitted, so it also catches a job
         // the worker has not picked up yet.
         m_stop.store(true);
@@ -178,26 +277,27 @@ void Commands::command(char* line) {
         emit("OK STOP\n");
         return;
     }
-    if (is("TIMING", 0)) {
-        if (job_pending() || m_transfer) {
-            emit("ERR BUSY\n");
-            return;
-        }
-        // The worker only touches m_image while a job is pending.
+    // The commands below read state that the worker changes while a job runs.
+    const bool reads_job_state = is("POS") || is("TIMING") || is("FETCH");
+    if (reads_job_state && arg_count == 0 && (job_pending() || m_transfer)) {
+        emit("ERR BUSY\n");
+        return;
+    }
+    if (is("POS") && arg_count == 0) {
+        emit_position("POS", m_scanner.position());
+        return;
+    }
+    if (is("TIMING") && arg_count == 0) {
         const auto& t = m_image.timing;
-        emit("TIMING %s %llu %llu %lu %lu\n", scan::Scanner::timing_stage_name(t.stage),
+        emit("TIMING %s %llu %llu %lu %lu\n", Scanner::timing_stage_name(t.stage),
              static_cast<unsigned long long>(t.budget_us),
              static_cast<unsigned long long>(t.elapsed_us),
              static_cast<unsigned long>(t.readings_per_point),
              static_cast<unsigned long>(t.readings_completed));
         return;
     }
-    if (is("FETCH", 0)) {
-        if (job_pending() || m_transfer) {
-            emit("ERR BUSY\n");
-            return;
-        }
-        if (!m_image.x_um || !m_image.y_um || !m_image.z_um) {
+    if (is("FETCH") && arg_count == 0) {
+        if (!m_image.stage_x_um || !m_image.tracking_um || !m_image.signal) {
             emit("ERR NO_IMAGE\n");
             return;
         }
@@ -210,32 +310,16 @@ void Commands::command(char* line) {
     // ---- Hardware jobs (run on the worker core) ----
     Job job;
     bool valid = false;
-    if (is("X", 2)) {
-        job.kind = Kind::X;
-        valid = parse_number(tokens[1], job.args[0]) && parse_number(tokens[2], job.args[1]);
-    } else if (is("Y", 1)) {
-        job.kind = Kind::Y;
-        valid = parse_number(tokens[1], job.args[0]);
-    } else if (is("Z", 1)) {
-        job.kind = Kind::Z;
-        valid = parse_number(tokens[1], job.args[0]);
-    } else if (is("MOVE", 4)) {
-        job.kind = Kind::Move;
-        valid = true;
-        for (unsigned i = 0; i < 4; ++i) {
-            valid = valid && parse_number(tokens[i + 1], job.args[i]);
-        }
-    } else if (is("ADC", 0)) {
+    if (is("MOVE_ABS") || is("MOVE_REL")) {
+        job.kind = is("MOVE_ABS") ? Kind::MoveAbs : Kind::MoveRel;
+        job.move.relative = job.kind == Kind::MoveRel;
+        valid = parse_move(args, arg_count, job.move);
+    } else if (is("ADC")) {
         job.kind = Kind::Adc;
-        valid = true;
-    } else if (is("SCAN", 8) || is("SCAN", 9)) {
-        auto& s = job.scan;
+        valid = arg_count == 0;
+    } else if (is("SCAN")) {
         job.kind = Kind::Scan;
-        valid = parse_number(tokens[1], s.x_extent_um) && parse_number(tokens[2], s.x_resolution_um) &&
-                parse_number(tokens[3], s.y_extent_um) && parse_number(tokens[4], s.y_resolution_um) &&
-                parse_number(tokens[5], s.sweep_hz) && parse_number(tokens[6], s.slow_speed_um_s) &&
-                parse_origin(tokens[7], s.origin) && parse_flag(tokens[8], s.return_to_origin) &&
-                (count == 9 || parse_sample_count(tokens[9], s.samples_per_point));
+        valid = parse_scan(args, arg_count, job.scan);
     }
     if (!valid) {
         emit("ERR SYNTAX\n");
@@ -274,11 +358,6 @@ void Commands::work() {
     m_state = State::Running;
     mutex_exit(&m_mutex);
 
-    m_value = 0;
-    m_raw = 0;
-    for (double& value : m_xyz) {
-        value = std::nan("");
-    }
     switch (job.kind) {
         case Kind::Scan:
             // Free the previous image first: two full images don't fit in RAM.
@@ -286,22 +365,13 @@ void Commands::work() {
             m_image = m_scanner.scan(job.scan, &m_stop);
             m_status = m_image.status;
             break;
-        case Kind::X:
-            m_status = m_scanner.move_slow(job.args[0], job.args[1], m_value, &m_stop);
-            break;
-        case Kind::Y:
-            m_status = m_scanner.set_fast_y(job.args[0], m_value, &m_stop);
-            break;
-        case Kind::Z:
-            m_status = m_scanner.set_fine_z(job.args[0], m_value, &m_stop);
-            break;
-        case Kind::Move:
-            m_status = m_scanner.move_xyz(job.args[0], job.args[1], job.args[2], job.args[3],
-                                          m_xyz, &m_stop);
+        case Kind::MoveAbs:
+        case Kind::MoveRel:
+            m_status = m_scanner.move(job.move, m_position, &m_stop);
             break;
         case Kind::Adc:
+            m_raw = 0;
             m_status = m_scanner.read_adc(m_raw, &m_stop);
-            m_value = m_scanner.conversions().adc_um(m_raw);
             break;
     }
 
@@ -317,7 +387,7 @@ void Commands::work() {
 void Commands::emit_scan_summary(const char* prefix) {
     emit("%s %u %lu %lu %lu %.17g %u\n", prefix, static_cast<unsigned>(m_image.status),
          static_cast<unsigned long>(m_image.rows), static_cast<unsigned long>(m_image.columns),
-         static_cast<unsigned long>(m_image.samples_acquired), m_image.final_x_um,
+         static_cast<unsigned long>(m_image.samples_acquired), m_image.final_stage_x_um,
          m_image.motor_was_late ? 1u : 0u);
 }
 
@@ -329,22 +399,24 @@ void Commands::poll() {
     }
     mutex_exit(&m_mutex);
 
-    // Only this core can submit the next job, so the results below cannot
-    // change while they are being reported.
+    // Only this core submits jobs, so the results cannot change while they
+    // are being reported.
     if (ready) {
         const auto status = static_cast<unsigned>(m_status);
         switch (m_job.kind) {
             case Kind::Scan:
                 emit_scan_summary("DONE SCAN");
                 break;
-            case Kind::Move:
-                emit("DONE MOVE %u %.17g %.17g %.17g\n", status, m_xyz[0], m_xyz[1], m_xyz[2]);
+            case Kind::MoveAbs:
+            case Kind::MoveRel: {
+                char prefix[32];
+                std::snprintf(prefix, sizeof(prefix), "DONE %s %u", name(m_job.kind), status);
+                emit_position(prefix, m_position);
                 break;
+            }
             case Kind::Adc:
-                emit("DONE ADC %u %u %.17g\n", status, m_raw, m_value);
-                break;
-            default:
-                emit("DONE %s %u %.17g\n", name(m_job.kind), status, m_value);
+                emit("DONE ADC %u %u %.17g\n", status, m_raw,
+                     m_scanner.conversions().signal(m_raw));
                 break;
         }
     }
@@ -357,13 +429,15 @@ void Commands::poll() {
     const std::size_t columns = m_image.columns;
     const std::size_t i = m_transfer_index++;
     if (i < rows) {
-        emit("X %lu %.9g\n", static_cast<unsigned long>(i), static_cast<double>(m_image.x_um[i]));
+        emit("SX %lu %.9g\n", static_cast<unsigned long>(i),
+             static_cast<double>(m_image.stage_x_um[i]));
     } else if (i < rows + columns) {
         const std::size_t j = i - rows;
-        emit("Y %lu %.9g\n", static_cast<unsigned long>(j), static_cast<double>(m_image.y_um[j]));
+        emit("T %lu %.9g\n", static_cast<unsigned long>(j),
+             static_cast<double>(m_image.tracking_um[j]));
     } else if (i < rows + columns + rows * columns) {
-        const std::size_t j = i - rows - columns;
-        emit("Z %lu %.9g\n", static_cast<unsigned long>(j), static_cast<double>(m_image.z_um[j]));
+        const std::size_t k = i - rows - columns;
+        emit("S %lu %.9g\n", static_cast<unsigned long>(k), static_cast<double>(m_image.signal[k]));
     } else {
         emit("END\n");
         m_transfer = false;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include "pico/mutex.h"
 #include "motion/conversions.h"
 #include "motion/motion_controller.h"
@@ -13,80 +14,89 @@
 
 namespace scan {
 
-// Axis convention:
-//   X = slow axis, TMC2209 stepper (relative pulse accounting, no homing)
-//   Y = fast axis, MCP4922 channel A (OPU tracking coil)
-//   Z = fine axis, MCP4922 channel B (OPU focus coil)
-// The measured signal (MCP3208) is also reported in "Z microns" once its
-// calibration is set; that value is independent of the commanded focus Z.
+// Owns all microscope hardware: the stage X stepper, the tracking and focus
+// coils (MCP4922 channels A and B) and the signal ADC (MCP3208).
 //
-// Scanner owns all three drivers, their GPIOs and both SPI peripherals. Every
-// public operation is blocking and exclusive: a second concurrent call returns
-// Busy. Construct it once, before launching the second core. Operations may be
-// called from either core, but never from an interrupt.
+// Every public operation blocks and is exclusive: a concurrent call returns
+// Busy. Construct once, before launching the second core; call operations
+// from either core but never from an interrupt.
 class Scanner {
 public:
-    // Corner names are Cartesian: left/right = min/max X, bottom/top = min/max
-    // Y, independent of acquisition direction.
+    // Scan origin within the requested rectangle. Left/right = min/max stage X,
+    // bottom/top = min/max tracking, independent of acquisition direction.
     enum class Origin { Center, BottomLeft, BottomRight, TopLeft, TopRight };
-    // Flyback sweeps every row toward increasing Y; Zigzag alternates.
+    // Flyback sweeps every row toward increasing tracking; Zigzag alternates.
     enum class SweepPattern { Flyback, Zigzag };
 
-    static constexpr auto kFastChannel = drivers::MCP4922::Channel::A; // Y
-    static constexpr auto kFineChannel = drivers::MCP4922::Channel::B; // Z
+    static constexpr auto kTrackingChannel = drivers::MCP4922::Channel::A;
+    static constexpr auto kFocusChannel = drivers::MCP4922::Channel::B;
 
     using Calibration = motion::Calibration;
 
-    // All values are set in microscope_config.h. The zero defaults here mean
-    // "not configured" and make the constructor report InvalidConfiguration.
+    // Set in microscope_config.h. The zero defaults describe no device and
+    // make the constructor report InvalidConfiguration.
     struct Config {
         drivers::MCP4922::Config dac{};
         drivers::MCP3208::Config adc{};
-        drivers::TMC2209::Config motor{};
+        drivers::TMC2209::Config stage_x_motor{};
         drivers::MCP3208::Channel adc_channel = drivers::MCP3208::Channel::CH0;
         Calibration calibration{};
-        // Absolute Y (calibrated DAC microns) that scan origins refer to.
-        // The X origin is wherever the motor is when a scan starts.
-        double fast_origin_um = 0.0;
+
+        // Absolute stage X travel. Power-on position is 0 (no homing), so the
+        // range must contain 0. Equal limits disable stage X motion.
+        double stage_x_min_um = 0.0;
+        double stage_x_max_um = 0.0;
+
+        double tracking_origin_um = 0.0;  // tracking position scan origins refer to
         SweepPattern sweep_pattern = SweepPattern::Flyback;
 
-        // Settling times in seconds. Zero leaves the single-axis DAC and ADC
-        // commands usable, but disables the operations that need the value.
-        double fast_settle_s = 0.0;          // Y step between scan points (inside each dwell)
-        double fast_flyback_settle_s = 0.0;  // Y full-span move: scan start, flyback, MOVE
-        double fine_settle_s = 0.0;          // Z focus, used by MOVE
-        double slow_settle_s = 0.0;          // X stage after each move
+        // Settling times (s). Moves wait for the ones they need (0 = no wait);
+        // scans require tracking_step, tracking_flyback and stage_x to be > 0.
+        double tracking_step_settle_s = 0.0;     // between neighbouring scan points
+        double tracking_flyback_settle_s = 0.0;  // full-span moves: scan start, flyback, MOVE
+        double focus_settle_s = 0.0;
+        double stage_x_settle_s = 0.0;
 
-        // Software allowance per SPI transfer/scheduling step during a scan.
-        // Overruns fail the scan with TimingOverrun rather than distort it.
+        // Scan scheduling allowance per SPI transfer (> 0). See scan/README.md.
         double io_margin_s = 0.0;
-
-        // Maximum X displacement from the start of each operation. Not an
-        // absolute travel limit: there is no homing, so repeated jogs add up.
-        double max_slow_travel_um = 0.0;
         std::size_t max_result_bytes = 0;  // memory budget for one scan image
     };
 
+    // Positions in microns; NaN = unknown (coils are not driven until first set).
+    struct Position {
+        double stage_x_um;
+        double tracking_um;
+        double focus_um;
+    };
+
+    // Axes to move; unset axes are left alone. stage_x_speed_um_s is required
+    // when stage_x is set. relative = values are offsets from the current position.
+    struct Move {
+        bool relative = false;
+        std::optional<double> stage_x_um;
+        std::optional<double> tracking_um;
+        std::optional<double> focus_um;
+        double stage_x_speed_um_s = 0.0;
+    };
+
     struct Parameters {
-        double x_extent_um;      // signed; the sign selects the row direction
-        double x_resolution_um;  // > 0
-        double y_extent_um;      // >= 0; zero = one column
-        double y_resolution_um;  // > 0
-        double sweep_hz;         // active rows/s (excludes X moves, flyback, settling)
-        double slow_speed_um_s;  // constant X speed, no acceleration ramp
+        double stage_x_extent_um;  // rows; the sign selects the row direction
+        double stage_x_step_um;    // > 0
+        double tracking_extent_um; // columns; >= 0 (0 = one column)
+        double tracking_step_um;   // > 0
+        double sweep_hz;           // rows/s while sampling (excludes moves and settling)
+        double stage_x_speed_um_s; // constant speed, no acceleration ramp
         Origin origin = Origin::Center;
-        // After a *successful* acquisition, move X back to where it was at
-        // scan entry and settle. Never attempted after an error or cancel.
+        // After a successful scan, move stage X back to where it started.
         bool return_to_origin = false;
-        // ADC readings averaged per point: >= 1, or -1 for as many as fit.
-        int32_t samples_per_point = 1;
+        int32_t samples_per_point = 1;  // ADC readings averaged; -1 = as many as fit
     };
 
     enum class Status {
-        // Part of serial protocol v1; do not renumber.
+        // Part of the serial protocol; do not renumber.
         Completed = 0, Busy = 1, InvalidConfiguration = 2, InvalidParameters = 3,
         ResolutionTooFine = 4, MemoryLimit = 5, AllocationFailed = 6, TimingOverrun = 7,
-        Cancelled = 8, MotorDiagnostic = 9, MotorRejected = 10
+        Cancelled = 8, MotorDiagnostic = 9, MotorRejected = 10, PositionUnknown = 11
     };
 
     enum class TimingStage { None, PointStart, DacUpdate, AdcStart, AdcRead, PointEnd };
@@ -100,15 +110,15 @@ public:
 
     struct Result {
         Status status = Status::InvalidParameters;
-        std::size_t columns = 0;           // Y positions
-        std::size_t rows = 0;              // X positions
+        std::size_t rows = 0;              // stage X positions
+        std::size_t columns = 0;           // tracking positions
         std::size_t samples_acquired = 0;  // completed (averaged) pixels
-        // Quantized commanded coordinates relative to the scan origin, not
-        // measured positions. Arrays are null if the scan failed validation.
-        std::unique_ptr<float[]> x_um;  // [row]
-        std::unique_ptr<float[]> y_um;  // [column], always increasing
-        std::unique_ptr<float[]> z_um;  // [row * columns + column]; NaN = not acquired
-        double final_x_um = 0.0;        // X offset from scan entry at the end
+        // Commanded positions relative to the scan origin (quantized, not
+        // measured). Null if the scan failed before allocation.
+        std::unique_ptr<float[]> stage_x_um;   // [row]
+        std::unique_ptr<float[]> tracking_um;  // [column], always increasing
+        std::unique_ptr<float[]> signal;       // [row * columns + column]; NaN = not acquired
+        double final_stage_x_um = 0.0;  // stage X offset from scan start at the end
         bool motor_was_late = false;
         TimingDiagnostic timing{};
 
@@ -119,26 +129,15 @@ public:
     Scanner(const Scanner&) = delete;
     Scanner& operator=(const Scanner&) = delete;
 
-    // Raster scan. Returns the whole image; on failure/cancellation it keeps
-    // the acquired pixels (others NaN). Afterwards the DAC holds its last code
-    // and the motor stays energized. See scan/README.md for timing details.
+    // Raster scan; keeps the acquired pixels on failure. Tracking holds its
+    // last position afterwards and the stage motor stays energized.
     Result scan(const Parameters& parameters, const std::atomic<bool>* stop = nullptr);
-
-    // Manual operations. `stop`, if given, must outlive the call.
-    // move_slow: relative X move, then waits slow_settle_s.
-    Status move_slow(double distance_um, double speed_um_s, double& actual_um,
-                     const std::atomic<bool>* stop = nullptr);
-    // set_fine_z / set_fast_y: absolute DAC position. Does NOT wait for the
-    // actuator to settle.
-    Status set_fine_z(double position_um, double& actual_um,
-                      const std::atomic<bool>* stop = nullptr);
-    Status set_fast_y(double position_um, double& actual_um,
-                      const std::atomic<bool>* stop = nullptr);
-    // Relative X plus absolute Y/Z. Y and Z latch together (LDAC), then X
-    // moves; returns after every axis has settled. Not a coordinated path.
-    Status move_xyz(double x_um, double y_um, double z_um, double speed_um_s,
-                    double (&actual)[3], const std::atomic<bool>* stop = nullptr);
+    // Validates every axis, then moves the coils (together, via LDAC), then
+    // the stage, then waits for the moved axes to settle. Reports the
+    // resulting position even on failure.
+    Status move(const Move& move, Position& actual, const std::atomic<bool>* stop = nullptr);
     Status read_adc(uint16_t& raw, const std::atomic<bool>* stop = nullptr);
+    Position position();  // last commanded position; call only while idle
 
     const motion::Conversions& conversions() const { return m_units; }
     bool busy();
@@ -147,22 +146,14 @@ public:
     static const char* status_name(Status status);
     static const char* timing_stage_name(TimingStage stage);
 
-    // Unit conversions; they return false/NaN for out-of-range input (no clamping).
-    bool fast_code(double um, uint16_t& code) const {
-        return m_units.dac_code(motion::Conversions::DacAxis::Y, um, code);
-    }
-    double fast_um(uint16_t code) const {
-        return m_units.dac_um(motion::Conversions::DacAxis::Y, code);
-    }
-    bool slow_pulses(double um, int32_t& pulses) const { return m_units.slow_pulses(um, pulses); }
-    double slow_um(int32_t pulses) const { return m_units.slow_um(pulses); }
-    double z_um(uint16_t code) const { return m_units.adc_um(code); }
-
 private:
+    using DacAxis = motion::Conversions::DacAxis;
+
     bool valid_config() const;
-    Status set_dac(drivers::MCP4922::Channel channel, double position,
-                   double& actual, const std::atomic<bool>* stop);
-    Status move_slow_to(int32_t target, uint32_t pps);
+    bool stage_x_enabled() const { return m_config.stage_x_min_um < m_config.stage_x_max_um; }
+    bool stage_x_in_range(int64_t pulses) const;
+    void write_tracking(uint16_t code);
+    Status move_stage_x_to(int32_t target, uint32_t pps);
     bool begin_operation(const std::atomic<bool>* stop);
     void end_operation();
     bool cancelled();
@@ -173,14 +164,17 @@ private:
     const Config m_config;
     Status m_configuration_status = Status::InvalidConfiguration;
     const motion::Conversions m_units;
-    uint32_t m_fast_settle_us = 0;
-    uint32_t m_fast_flyback_settle_us = 0;
-    uint32_t m_fine_settle_us = 0;
-    uint32_t m_slow_settle_us = 0;
+    uint32_t m_tracking_step_settle_us = 0;
+    uint32_t m_tracking_flyback_settle_us = 0;
+    uint32_t m_focus_settle_us = 0;
+    uint32_t m_stage_x_settle_us = 0;
     uint32_t m_io_margin_us = 0;
-    std::unique_ptr<motion::MotionController> m_motion;
+    std::unique_ptr<motion::MotionController> m_stage_x;
     std::unique_ptr<drivers::MCP4922> m_dac;
     std::unique_ptr<drivers::MCP3208> m_adc;
+    // Last DAC codes written (the DAC cannot be read back).
+    std::optional<uint16_t> m_tracking_code;
+    std::optional<uint16_t> m_focus_code;
 
     // Guards the operation state below, which other cores may query/cancel.
     mutex_t m_state_mutex;

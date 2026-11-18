@@ -4,30 +4,18 @@
 #include "pico/stdlib.h"
 #include "hardware/spi.h"
 
-// Driver for the MCP4922 dual 12-bit voltage output DAC (DS22250A).
+// MCP4922 dual 12-bit voltage-output DAC (datasheet DS22250A, in resources/).
 //
-// Every transfer is one 16-bit write command: four configuration bits
-// (A/B, BUF, GA, SHDN) followed by twelve data bits, clocked MSB first in
-// mode 0,0 with CS held low for all sixteen clocks.  The device is
-// write-only -- nothing is ever read back -- and the input register is
-// latched on the CS rising edge (Section 5.2).
+// Each write is one 16-bit command (A/B, BUF, GA, SHDN + 12 data bits), SPI
+// mode 0,0, with CS low for all 16 clocks; the device is write-only.
 //
-// Writes block; one costs about a microsecond at 20 MHz, and the output
-// settles 4.5 us after it is latched.
+// LDAC: with pin_ldac >= 0 the driver holds LDAC high and pulses it after
+// writing, so write_dual() updates both outputs at the same instant. With
+// pin_ldac = -1, LDAC must be tied low and each output updates on its own CS
+// rising edge (~1 us apart).
 //
-// LDAC behavior:
-//   pin_ldac >= 0 : the driver holds LDAC high and pulses it after a
-//                   write, so write_dual() updates both outputs at the
-//                   same instant.
-//   pin_ldac == -1: tie LDAC low on the board.  Each output updates on
-//                   its own CS rising edge, so write_dual() moves the two
-//                   channels about a microsecond apart.
-//
-// The driver owns the SPI instance: it sets 16-bit frames in the
-// constructor and never changes them.
-//
-// Out of power-on reset both outputs are high impedance (~500 kOhm) until
-// the first write command has been latched.
+// The driver configures its SPI instance once (16-bit frames). Outputs are
+// high impedance after power-on until the first write.
 
 namespace drivers {
 
@@ -58,25 +46,18 @@ public:
     MCP4922(const MCP4922&) = delete;
     MCP4922& operator=(const MCP4922&) = delete;
 
-    // --- Configuration (takes effect on the next write) ---
+    // Take effect on the next write.
     void set_gain(Gain gain);
     void set_buffering(Buffering buffering);
 
-    // --- Writes ---
-    // Bits above the twelfth of a code are ignored.
+    // Writes block for ~1 us at 20 MHz; the output settles ~4.5 us later.
+    // Code bits above bit 11 are ignored.
     void write(Channel ch, uint16_t code);
+    void write_dual(uint16_t code_a, uint16_t code_b);  // see the LDAC note above
 
-    // Load both input registers, then latch.  Simultaneous only when the
-    // driver manages LDAC; see the LDAC note above.
-    void write_dual(uint16_t code_a, uint16_t code_b);
-
-    // Software shutdown of one channel (SHDN = 0): its amplifier is turned
-    // off and the output is tied to 500 kOhm.  Any later write to that
-    // channel brings it back, settling in under 10 us.
+    // Turn one output off (high impedance, 500 kOhm to ground) until its next write.
     void shutdown(Channel ch);
 
-    // The 16-bit command a code produces under the current gain and
-    // buffering settings.
     uint16_t format_command(Channel ch, uint16_t code) const;
 
 private:
