@@ -15,6 +15,15 @@ bool number(const char* text, double& value) {
     value = std::strtod(text, &end);
     return end != text && *end == '\0' && errno != ERANGE && std::isfinite(value);
 }
+bool sample_count(const char* text, int32_t& value) {
+    errno = 0;
+    char* end;
+    const long count = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || errno == ERANGE ||
+        count > INT32_MAX || (count != -1 && count < 1)) { return false; }
+    value = static_cast<int32_t>(count);
+    return true;
+}
 bool origin(const char* text, scan::Scanner::Origin& value) {
     using O = scan::Scanner::Origin;
     struct Entry { const char* name; O value; };
@@ -88,6 +97,21 @@ void Commands::command(char* line) {
     if (!count) { return; }
     const auto is = [&](const char* text) { return std::strcmp(tokens[0], text) == 0; };
     if (is("PING") && count == 1) { emit("PONG 1\n"); return; }
+    if (is("TIMING") && count == 1) {
+        mutex_enter_blocking(&m_mutex);
+        const bool busy = m_state != State::Idle;
+        mutex_exit(&m_mutex);
+        if (busy || m_transfer) { emit("ERR BUSY\n"); return; }
+        // The worker cannot change the retained result until core 0 submits
+        // another job. Keep diagnostics out of the acquisition timing path.
+        const auto& t = m_image.timing;
+        emit("TIMING %s %llu %llu %lu %lu\n", scan::Scanner::timing_stage_name(t.stage),
+            static_cast<unsigned long long>(t.budget_us),
+            static_cast<unsigned long long>(t.elapsed_us),
+            static_cast<unsigned long>(t.readings_per_point),
+            static_cast<unsigned long>(t.readings_completed));
+        return;
+    }
     if (is("STATUS") && count == 1) {
         mutex_enter_blocking(&m_mutex);
         const bool busy = m_state != State::Idle;
@@ -127,12 +151,13 @@ void Commands::command(char* line) {
         job.kind = Kind::Z;
     } else if (is("ADC") && count == 1) {
         job.kind = Kind::Adc;
-    } else if (is("SCAN") && count == 9 &&
+    } else if (is("SCAN") && (count == 9 || count == 10) &&
         number(tokens[1], job.scan.x_extent_um) && number(tokens[2], job.scan.x_resolution_um) &&
         number(tokens[3], job.scan.y_extent_um) && number(tokens[4], job.scan.y_resolution_um) &&
         number(tokens[5], job.scan.sweep_hz) && number(tokens[6], job.scan.slow_speed_um_s) &&
         origin(tokens[7], job.scan.origin) &&
-        (std::strcmp(tokens[8], "0") == 0 || std::strcmp(tokens[8], "1") == 0)) {
+        (std::strcmp(tokens[8], "0") == 0 || std::strcmp(tokens[8], "1") == 0) &&
+        (count == 9 || sample_count(tokens[9], job.scan.samples_per_point))) {
         job.kind = Kind::Scan;
         job.scan.return_to_origin = tokens[8][0] == '1';
     } else { emit("ERR SYNTAX\n"); return; }

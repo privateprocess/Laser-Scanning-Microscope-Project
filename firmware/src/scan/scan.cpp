@@ -7,6 +7,7 @@
 #include "hardware/gpio.h"
 
 namespace scan {
+using DacAxis = motion::Conversions::DacAxis;
 namespace {
 
 bool positive(double value) { return std::isfinite(value) && value > 0.0; }
@@ -37,9 +38,13 @@ Scanner::Scanner(const Config& config)
     if (!valid_config()) {
         return; // Reject wiring conflicts before any GPIO/SPI initialization.
     }
-    if (!positive(m_units.um_per_pulse())) { return; }
+    // Inverted X has a negative displacement per pulse, but a positive step size.
+    if (!positive(std::abs(m_units.um_per_pulse()))) { return; }
     m_fast_settle_us = static_cast<uint32_t>(std::ceil(config.fast_settle_s * 1e6));
+    m_fast_flyback_settle_us = static_cast<uint32_t>(std::ceil(config.fast_flyback_settle_s * 1e6));
+    m_fine_settle_us = static_cast<uint32_t>(std::ceil(config.fine_settle_s * 1e6));
     m_slow_settle_us = static_cast<uint32_t>(std::ceil(config.slow_settle_s * 1e6));
+    m_io_margin_us = static_cast<uint32_t>(std::ceil(config.io_margin_s * 1e6));
     m_motion.reset(new (std::nothrow) motion::MotionController(config.motor));
     m_dac.reset(new (std::nothrow) drivers::MCP4922(config.dac));
     m_adc.reset(new (std::nothrow) drivers::MCP3208(config.adc));
@@ -50,6 +55,11 @@ Scanner::Scanner(const Config& config)
 bool Scanner::valid_config() const {
     const auto& c = m_config;
     const auto& k = c.calibration;
+
+    // Reject invalid enum casts before hardware initialization.
+    if (c.sweep_pattern != SweepPattern::Flyback && c.sweep_pattern != SweepPattern::Zigzag) {
+        return false;
+    }
 
     // Each driver configures its SPI peripheral once at construction. Sharing
     // would leave one using the other's frame width (DAC: 16 bits, ADC: 8 bits)
@@ -75,9 +85,10 @@ bool Scanner::valid_config() const {
     // be negative (inverted sensor response), but zero means uncalibrated here.
     // NaN/Inf are explicitly rejected because ordinary range comparisons alone
     // do not reliably reject NaN before converting floating values to integers.
-    if (!std::isfinite(k.fast_min_um) || !std::isfinite(k.fast_max_um) ||
-        !positive(k.fast_max_um - k.fast_min_um) ||
-        !positive(k.slow_um_per_revolution) || k.motor_full_steps_per_revolution == 0 ||
+    if (!std::isfinite(k.dac_y.zero_scale_um) || !std::isfinite(k.dac_y.full_scale_um) ||
+        !positive(k.dac_y.full_scale_um - k.dac_y.zero_scale_um) ||
+        !positive(k.slow_um_per_revolution) ||
+        k.motor_full_steps_per_revolution == 0 ||
         motion::Conversions::microstep_count(c.motor.microsteps) == 0 ||
         !std::isfinite(k.z_um_per_count) ||
         !std::isfinite(k.z_offset_um)) {
@@ -92,15 +103,20 @@ bool Scanner::valid_config() const {
     // Zero permits manual calibration commands; scan/move check their required
     // settling values before motion. Convert seconds
     // to whole microseconds only after checking they fit the uint32_t timers.
-    // fast_settle_s must cover the full flyback as well as adjacent pixel moves.
+    // Small-step and full-span Y settling are independent: only small-step
+    // settling consumes the per-point acquisition budget.
     if ((!std::isfinite(c.fast_settle_s) || c.fast_settle_s < 0) || c.fast_settle_s > UINT32_MAX / 1e6 ||
-        (!std::isfinite(c.slow_settle_s) || c.slow_settle_s < 0) || c.slow_settle_s > UINT32_MAX / 1e6) {
+        (!std::isfinite(c.fast_flyback_settle_s) || c.fast_flyback_settle_s < 0) ||
+        c.fast_flyback_settle_s > UINT32_MAX / 1e6 ||
+        (!std::isfinite(c.slow_settle_s) || c.slow_settle_s < 0) || c.slow_settle_s > UINT32_MAX / 1e6 ||
+        (!std::isfinite(c.fine_settle_s) || c.fine_settle_s < 0) || c.fine_settle_s > UINT32_MAX / 1e6 ||
+        !positive(c.io_margin_s) || c.io_margin_s > UINT32_MAX / 1e6) {
         return false;
     }
 
     // Travel is bounded relative to the current position at each scan start;
     // without homing/limit switches this cannot enforce absolute stage limits.
-    // Zero travel permits fine-Z/ADC setup but disables Y moves and scans.
+    // Zero travel permits DAC/ADC setup but disables X moves and scans.
     // Even a one-point result needs one float each for X, Y, and Z. Larger grids
     // are checked against this budget in run(), before allocation or movement.
     if ((!std::isfinite(c.max_slow_travel_um) || c.max_slow_travel_um < 0) || c.max_result_bytes < 3 * sizeof(float)) {
@@ -111,7 +127,7 @@ bool Scanner::valid_config() const {
     // ends of each linear range so conversion to float cannot produce infinity.
     // For Z, the endpoints are raw ADC counts 0 and 4095; a negative slope is OK.
     const double bound = std::numeric_limits<float>::max();
-    if (std::abs(k.fast_min_um) > bound || std::abs(k.fast_max_um) > bound ||
+    if (std::abs(k.dac_y.zero_scale_um) > bound || std::abs(k.dac_y.full_scale_um) > bound ||
         c.max_slow_travel_um > bound || std::abs(k.z_offset_um) > bound ||
         (m_units.adc_calibrated() && (!std::isfinite(z_um(drivers::MCP3208::kMaxCode)) ||
         std::abs(z_um(drivers::MCP3208::kMaxCode)) > bound))) {
@@ -144,6 +160,18 @@ bool Scanner::busy() {
     const bool value = m_busy;
     mutex_exit(&m_state_mutex);
     return value;
+}
+
+const char* Scanner::timing_stage_name(TimingStage stage) {
+    switch (stage) {
+        case TimingStage::None: return "none";
+        case TimingStage::PointStart: return "point_start";
+        case TimingStage::DacUpdate: return "dac_update";
+        case TimingStage::AdcStart: return "adc_start";
+        case TimingStage::AdcRead: return "adc_read";
+        case TimingStage::PointEnd: return "point_end";
+    }
+    return "unknown";
 }
 
 const char* Scanner::status_name(Status status) {
@@ -220,15 +248,20 @@ Scanner::Status Scanner::set_dac(drivers::MCP4922::Channel channel, double posit
     if (!begin_operation(stop)) { return Status::Busy; }
     Status status = m_configuration_status;
     uint16_t code = 0;
-    if (status == Status::Completed && !m_units.dac_code(position, code)) {
+    const DacAxis axis = channel == drivers::MCP4922::Channel::A ? DacAxis::Y : DacAxis::Z;
+    // Missing focus calibration must not disable tracking scans or raw ADC reads.
+    if (status == Status::Completed && !m_units.dac_calibrated(axis)) {
+        status = Status::InvalidConfiguration;
+    }
+    if (status == Status::Completed && !m_units.dac_code(axis, position, code)) {
         status = Status::InvalidParameters;
     }
     if (status == Status::Completed) { status = wait_until(get_absolute_time()); }
     if (status == Status::Completed) {
         m_dac->write(channel, code);
-        actual = m_units.dac_um(code);
+        actual = m_units.dac_um(axis, code);
         // Completion acknowledges the DAC update, not mechanical settling.
-        // The caller must allow the measured Z settling time before ADC reads.
+        // The caller must allow this actuator's measured settling time before ADC reads.
     }
     end_operation();
     return status;
@@ -293,9 +326,10 @@ Scanner::Status Scanner::move_xyz(double x, double y, double z, double speed,
     uint32_t pps = 0;
     if (status == Status::Completed &&
         (!positive(m_config.max_slow_travel_um) || !positive(m_config.slow_settle_s) ||
-         !positive(m_config.fast_settle_s))) { status = Status::InvalidConfiguration; }
+         !positive(m_config.fast_flyback_settle_s) || !positive(m_config.fine_settle_s) ||
+         !m_units.dac_calibrated(DacAxis::Z))) { status = Status::InvalidConfiguration; }
     if (status == Status::Completed &&
-        (!m_units.dac_code(y, y_code) || !m_units.dac_code(z, z_code) ||
+        (!m_units.dac_code(DacAxis::Y, y, y_code) || !m_units.dac_code(DacAxis::Z, z, z_code) ||
          !m_units.slow_pulses(x, target) || !m_units.slow_rate(speed, pps))) {
         status = Status::InvalidParameters;
     }
@@ -313,9 +347,10 @@ Scanner::Status Scanner::move_xyz(double x, double y, double z, double speed,
         // LDAC pulse; the motor follows at its requested independent speed.
         const int32_t start = m_motion->position_pulses();
         m_dac->write_dual(y_code, z_code);
-        actual[1] = m_units.dac_um(y_code);
-        actual[2] = m_units.dac_um(z_code);
-        const auto dac_settled = delayed_by_us(get_absolute_time(), m_fast_settle_us);
+        actual[1] = m_units.dac_um(DacAxis::Y, y_code);
+        actual[2] = m_units.dac_um(DacAxis::Z, z_code);
+        const auto dac_settled = delayed_by_us(get_absolute_time(),
+            std::max(m_fast_flyback_settle_us, m_fine_settle_us));
         status = move_slow_to(target, pps);
         actual[0] = m_units.slow_um(m_motion->position_pulses() - start);
         if (status == Status::Completed) {
@@ -333,6 +368,7 @@ Scanner::Result Scanner::run(const Parameters& p) {
     // Raw ADC/manual fine-Z commands remain available before distance calibration.
     // Scanning requires measured ADC scale, mechanical settling, and travel bounds.
     if (!m_units.adc_calibrated() || !positive(m_config.fast_settle_s) ||
+        !positive(m_config.fast_flyback_settle_s) ||
         !positive(m_config.slow_settle_s) || !positive(m_config.max_slow_travel_um)) {
         r.status = Status::InvalidConfiguration;
         return r;
@@ -351,7 +387,8 @@ Scanner::Result Scanner::run(const Parameters& p) {
     if (!std::isfinite(p.y_extent_um) || p.y_extent_um < 0.0 ||
         !std::isfinite(p.x_extent_um) || !positive(p.y_resolution_um) ||
         !positive(p.x_resolution_um) || !positive(p.sweep_hz) ||
-        !positive(p.slow_speed_um_s)) {
+        !positive(p.slow_speed_um_s) ||
+        (p.samples_per_point != -1 && p.samples_per_point < 1)) {
         return r;
     }
     // The selected point of the requested rectangle is the physical reference.
@@ -385,10 +422,10 @@ Scanner::Result Scanner::run(const Parameters& p) {
     }
     uint32_t pps = 0;
     if (!m_units.slow_rate(p.slow_speed_um_s, pps)) { return r; }
-    const double fast_lsb = (m_config.calibration.fast_max_um -
-        m_config.calibration.fast_min_um) / drivers::MCP4922::kMaxCode;
+    const double fast_lsb = (m_config.calibration.dac_y.full_scale_um -
+        m_config.calibration.dac_y.zero_scale_um) / drivers::MCP4922::kMaxCode;
     if ((p.y_extent_um > 0 && p.y_resolution_um < fast_lsb) ||
-        (p.x_extent_um != 0 && p.x_resolution_um < m_units.um_per_pulse())) {
+        (p.x_extent_um != 0 && p.x_resolution_um < std::abs(m_units.um_per_pulse()))) {
         r.status = Status::ResolutionTooFine;
         return r;
     }
@@ -401,19 +438,38 @@ Scanner::Result Scanner::run(const Parameters& p) {
         return r;
     }
     const double slot_us = 1e6 / (p.sweep_hz * static_cast<double>(r.columns));
-    // Leave time for acquisition + next DAC write + measured mechanical settling.
-    // Wire time is only a lower bound. Runtime checks include actual SPI/software
-    // overhead and reject an overrun instead of emitting a catch-up burst.
-    const double adc_hz = std::clamp(m_config.adc.baudrate,
-        drivers::MCP3208::kMinBaudrate, drivers::MCP3208::kMaxBaudrate);
-    const double dac_hz = std::min(m_config.dac.baudrate, drivers::MCP4922::kMaxBaudrate);
-    const double minimum_slot = m_fast_settle_us + 24e6 / adc_hz + 1 +
-        16e6 / dac_hz + (m_config.dac.pin_ldac >= 0 ? 1 : 0);
-    if (!std::isfinite(slot_us) || slot_us < minimum_slot ||
-        1e6 / p.sweep_hz > UINT32_MAX) {
-        r.status = Status::InvalidParameters;
-        return r;
-    }
+    // Use the actual clock divisors selected by the SDK, not requested SPI rates.
+    // Wire times include the bare drivers' CS-high/LDAC delays. The configurable
+    // margin budgets scheduling, GPIO, locks and arithmetic; runtime checks are
+    // still required because these are not hard real-time worst-case guarantees.
+    const double adc_hz = spi_get_baudrate(m_config.adc.spi);
+    const double dac_hz = spi_get_baudrate(m_config.dac.spi);
+    if (adc_hz <= 0 || dac_hz <= 0) { r.status = Status::InvalidConfiguration; return r; }
+    const uint64_t adc_budget = static_cast<uint64_t>(std::ceil(24e6 / adc_hz)) + 1 + m_io_margin_us;
+    const uint64_t dac_budget = static_cast<uint64_t>(std::ceil(16e6 / dac_hz)) +
+        (m_config.dac.pin_ldac >= 0 ? 1 : 0) + m_io_margin_us;
+    const uint64_t sampling_offset = dac_budget + m_fast_settle_us;
+    const uint64_t reserved = sampling_offset + m_io_margin_us; // tail: mean/calibration
+    // Check floating values before converting. A row is bounded to UINT32_MAX
+    // microseconds; products below use 64 bits to cover every legal count/time.
+    if (!std::isfinite(slot_us) || slot_us < 1 ||
+        !std::isfinite(1e6 / p.sweep_hz) || 1e6 / p.sweep_hz > UINT32_MAX) { return r; }
+    const uint64_t point_us = static_cast<uint64_t>(std::floor(slot_us));
+    if (point_us < reserved + adc_budget) { return r; }
+    const uint64_t window_us = point_us - reserved;
+    const uint64_t max_samples = window_us / adc_budget;
+    const uint64_t readings = p.samples_per_point == -1 ? max_samples :
+        static_cast<uint64_t>(p.samples_per_point);
+    if (readings > max_samples) { return r; } // exact counts are never silently reduced
+    r.timing.readings_per_point = static_cast<uint32_t>(readings);
+    // Precompute integer schedules before timing starts. Floating-point rounding
+    // and 64-bit division must not consume each point/read's small IO allowance.
+    const uint64_t row_us = static_cast<uint64_t>(std::llround(1e6 / p.sweep_hz));
+    const uint64_t point_base_us = row_us / r.columns;
+    const uint64_t point_remainder = row_us % r.columns;
+    const uint64_t start_span = window_us - adc_budget;
+    const uint64_t sample_gap = readings > 1 ? start_span / (readings - 1) : 0;
+    const uint64_t sample_remainder = readings > 1 ? start_span % (readings - 1) : 0;
     const std::size_t count = r.columns * r.rows;
     r.y_um.reset(new (std::nothrow) float[r.columns]);
     r.x_um.reset(new (std::nothrow) float[r.rows]);
@@ -468,13 +524,29 @@ Scanner::Result Scanner::run(const Parameters& p) {
         r.motor_was_late = m_motion->late();
         return status;
     };
+    auto timing_failed = [&](TimingStage stage, absolute_time_t start, uint64_t budget) {
+        const uint64_t elapsed = static_cast<uint64_t>(absolute_time_diff_us(start, get_absolute_time()));
+        if (elapsed <= budget) { return false; }
+        r.status = Status::TimingOverrun;
+        r.timing.stage = stage;
+        r.timing.budget_us = budget;
+        r.timing.elapsed_us = elapsed;
+        return true;
+    };
     for (std::size_t row = 0; row < r.rows; ++row) {
         r.status = wait_until(get_absolute_time());
         if (!r.completed()) { return r; }
-        // Initial positioning or unsampled flyback. The configured fast settling
-        // time must include the full-span response; there is no position feedback.
-        m_dac->write(m_config.dac_channel, code_at(0));
-        const auto fast_settled = delayed_by_us(get_absolute_time(), m_fast_settle_us);
+        const bool reverse = m_config.sweep_pattern == SweepPattern::Zigzag && row % 2 != 0;
+        auto fast_settled = get_absolute_time();
+        if (row == 0 || m_config.sweep_pattern == SweepPattern::Flyback) {
+            // Initial positioning or flyback may span all of Y. Measure settling
+            // from actual DAC completion and overlap it with X positioning.
+            m_dac->write(m_config.dac_channel, code_at(0));
+            fast_settled = delayed_by_us(get_absolute_time(), m_fast_flyback_settle_us);
+        }
+        // Zigzag holds the previous row's settled endpoint while X moves. Its
+        // next row starts at that same sampled grid point, without a DAC write
+        // or a full-span wait (including when there is only one column).
         const int32_t target = pulses_at(row);
         r.status = position_row(target);
         if (!r.completed()) { return r; }
@@ -483,34 +555,65 @@ Scanner::Result Scanner::run(const Parameters& p) {
             ? slow_settled : fast_settled);
         if (!r.completed()) { return r; }
         // First point is positioned and both axes have settled.
-        const auto origin = get_absolute_time();
-        for (std::size_t sample = 0; sample < r.columns; ++sample) {
-            const std::size_t column = sample;
-            const auto due = delayed_by_us(origin,
-                static_cast<uint64_t>(std::llround((sample + 1) * slot_us)));
-            r.status = wait_until(due);
-            if (!r.completed()) { return r; }
-            // Sample CURRENT position before commanding the NEXT position.
-            const uint16_t raw = m_adc->read(m_config.adc_channel);
-            r.z_um[row * r.columns + column] = static_cast<float>(z_um(raw));
-            ++r.samples_acquired;
-            if (absolute_time_diff_us(due, get_absolute_time()) >= slot_us) {
-                r.status = Status::TimingOverrun;
-                return r;
-            }
-            if (sample + 1 < r.columns) {
-                r.status = wait_until(get_absolute_time());
+        uint64_t point_error = r.columns / 2; // nearest-us rounding of row boundaries
+        absolute_time_t point_start = nil_time;
+        for (std::size_t column = 0; column < r.columns; ++column) {
+            const std::size_t data_column = reverse ? r.columns - 1 - column : column;
+            uint64_t duration = point_base_us;
+            point_error += point_remainder;
+            if (point_error >= r.columns) { ++duration; point_error -= r.columns; }
+            // Prepare before the next transition, while the previous DAC value
+            // is still held. The first point has no preceding deadline: it is
+            // already settled, so establish its epoch only after this setup.
+            const uint16_t next_code = column != 0 ? code_at(data_column) : 0;
+            uint64_t sum = 0; // bounded by UINT32_MAX * 4095, well within 64 bits
+            uint64_t offset = readings == 1 ? start_span / 2 : 0;
+            uint64_t sample_error = 0;
+            r.timing.readings_completed = 0;
+            if (column == 0) { point_start = get_absolute_time(); }
+            const auto point_end = delayed_by_us(point_start, duration);
+            const auto safe_start = delayed_by_us(point_start, sampling_offset);
+            if (column != 0) {
+                r.status = wait_until(point_start);
                 if (!r.completed()) { return r; }
-                const std::size_t next_column = column + 1;
-                m_dac->write(m_config.dac_channel, code_at(next_column));
-                const auto settled = delayed_by_us(get_absolute_time(), m_fast_settle_us);
-                const auto next_due = delayed_by_us(origin,
-                    static_cast<uint64_t>(std::llround((sample + 2) * slot_us)));
-                if (absolute_time_diff_us(settled, next_due) < 0) {
-                    r.status = Status::TimingOverrun;
-                    return r;
+                if (timing_failed(TimingStage::PointStart, point_start, m_io_margin_us)) { return r; }
+                m_dac->write(m_config.dac_channel, next_code);
+                if (timing_failed(TimingStage::DacUpdate, point_start, dac_budget)) { return r; }
+            }
+            // Uniform ADC start targets span the settled window while leaving a
+            // full read budget at the end. One reading uses its midpoint. Integer
+            // rounding changes spacing by at most 1 us. No DAC writes occur here.
+            for (uint64_t i = 0; i < readings; ++i) {
+                const auto due = delayed_by_us(safe_start, offset);
+                r.status = wait_until(due);
+                if (!r.completed()) { return r; }
+                if (timing_failed(TimingStage::AdcStart, due, m_io_margin_us)) { return r; }
+                sum += m_adc->read(m_config.adc_channel);
+                ++r.timing.readings_completed;
+                if (timing_failed(TimingStage::AdcRead, due, adc_budget)) { return r; }
+                offset += sample_gap;
+                sample_error += sample_remainder;
+                if (readings > 1 && sample_error >= readings - 1) {
+                    ++offset; sample_error -= readings - 1;
                 }
             }
+            // Commit only complete, on-time averages; interrupted pixels remain
+            // NaN. Convert the fractional mean once, without integer truncation.
+            const float z = static_cast<float>(m_units.adc_um(
+                static_cast<double>(sum) / static_cast<double>(readings)));
+            if (timing_failed(TimingStage::PointEnd, point_start, duration)) { return r; }
+            // Storage always follows increasing Y, regardless of sweep direction.
+            // An interrupted reverse row can have valid cells at its high-Y end.
+            r.z_um[row * r.columns + data_column] = z;
+            ++r.samples_acquired;
+            // Only the final point waits here. Otherwise the next iteration
+            // must prepare BEFORE this deadline, not after waking up at it.
+            if (column + 1 == r.columns) {
+                r.status = wait_until(point_end);
+                if (!r.completed()) { return r; }
+                if (timing_failed(TimingStage::PointEnd, point_end, m_io_margin_us)) { return r; }
+            }
+            point_start = point_end;
         }
     }
     // Check cancellation/DIAG again after the final ADC transaction before
