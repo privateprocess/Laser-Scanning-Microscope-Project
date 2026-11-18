@@ -4,3 +4,6 @@ kicad/archived/voice_coil_driver_test_redesign/.history
 .DS_Store
 # KiCad lock files
 *.lck
+
+# Scratch output from the Python client (keepers go in pictures/finals/)
+firmware/python/data/
