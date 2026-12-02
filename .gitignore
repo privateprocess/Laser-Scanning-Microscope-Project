@@ -7,3 +7,5 @@ kicad/archived/voice_coil_driver_test_redesign/.history
 
 # Scratch output from the Python client (keepers go in pictures/finals/)
 firmware/python/data/
+# Machine-specific settings and calibration (serial port, servo gains)
+firmware/python/local/

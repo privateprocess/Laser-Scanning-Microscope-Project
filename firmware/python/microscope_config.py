@@ -2,11 +2,16 @@
 
 Firmware settings (calibration, limits, timing) are in ../src/microscope_config.h.
 Command-line options and API arguments override these.
+
+Machine-specific values (serial port, servo gains, focus calibration) go in
+local/settings.json, which git ignores. Its upper-case keys override the
+constants below, e.g. {"SERIAL_PORT": "/dev/serial/by-id/usb-Raspberry_Pi_Pico_..."}.
+Other keys are read through local_settings() / saved with save_local_settings().
 """
+import json
 from pathlib import Path
 
-SERIAL_PORT = None  # None asks at startup; or e.g. "/dev/ttyACM0" / "COM3"
-SERIAL_PORT = "/dev/ttyACM1"
+SERIAL_PORT = None  # None asks at startup; set it in local/settings.json
 
 TIMEOUT_S = 300.0   # longest wait for one command (a large scan can take minutes)
 REPLY_TIMEOUT_S = 3.0  # wait for replies that should be immediate (PING, POS, OK ...)
@@ -27,3 +32,34 @@ FOCUS_SWEEP_START_UM = 0.0
 FOCUS_SWEEP_END_UM = -1000.0
 FOCUS_SWEEP_POINTS = 101
 FOCUS_SWEEP_SETTLE_S = 0.1
+
+# ---- Local overrides (gitignored) ----------------------------------------
+LOCAL_DIR = Path(__file__).resolve().parent / "local"
+LOCAL_SETTINGS = LOCAL_DIR / "settings.json"
+
+
+def local_settings() -> dict:
+    """Contents of local/settings.json, or {} if it doesn't exist."""
+    try:
+        with open(LOCAL_SETTINGS, encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{LOCAL_SETTINGS} must hold a JSON object")
+    return data
+
+
+def save_local_settings(updates: dict) -> None:
+    """Merge `updates` into local/settings.json (takes effect for overrides on restart)."""
+    data = local_settings()
+    data.update(updates)
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = LOCAL_SETTINGS.with_suffix(".tmp")
+    with open(temporary, "w", encoding="utf-8") as file:
+        json.dump(data, file, indent=2, sort_keys=True)
+        file.write("\n")
+    temporary.replace(LOCAL_SETTINGS)
+
+
+globals().update({key: value for key, value in local_settings().items() if key.isupper()})

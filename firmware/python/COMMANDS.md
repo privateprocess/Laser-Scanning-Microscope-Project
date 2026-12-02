@@ -13,7 +13,11 @@ python3 -m serial.tools.list_ports -v    # it shows as "Pico - Board CDC"
 ```
 
 Ignore the `Debug_Probe` entry. The by-id path never changes for a given board, so put it in
-`SERIAL_PORT` in [microscope_config.py](microscope_config.py) and the prompt won't ask for it.
+`local/settings.json` (gitignored; create it) and the prompt won't ask for it:
+
+```json
+{"SERIAL_PORT": "/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00"}
+```
 
 ## Interactive prompt
 
