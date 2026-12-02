@@ -24,14 +24,17 @@ PLOT_DPI = 200
 MAX_FETCH_POINTS = 1_000_000
 
 SCAN_ORIGIN = "CENTER"
-SCAN_SAMPLES_PER_POINT = 1
+SCANS_DIR = DATA_DIR / "scans"  # the web UI saves one folder per scan here
 
-# Focus sweep. Keep inside the firmware's focus calibration range (the client
-# can't read it). The settle time is a trial value, not a measured one.
+# Focus sweep (FSWEEP). Keep inside the firmware's focus calibration range (the
+# client can't read it). At most 600 µm/s at the 5 kHz sampler rate.
 FOCUS_SWEEP_START_UM = 0.0
 FOCUS_SWEEP_END_UM = -1000.0
-FOCUS_SWEEP_POINTS = 101
-FOCUS_SWEEP_SETTLE_S = 0.1
+FOCUS_SWEEP_SPEED_UM_S = 100.0
+
+# Web UI
+WEBUI_PORT = 8000
+STREAM_HZ = 20  # telemetry lines per second
 
 # ---- Local overrides (gitignored) ----------------------------------------
 LOCAL_DIR = Path(__file__).resolve().parent / "local"

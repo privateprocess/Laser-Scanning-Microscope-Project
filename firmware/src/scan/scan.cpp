@@ -868,6 +868,8 @@ void Scanner::run_sweep(const SweepParameters& p, Sweep& s, std::atomic<std::siz
         return;
     }
     const int step = end_code >= start_code ? 1 : -1;
+    s.start_code = start_code;
+    s.step = step;
     s.points = static_cast<std::size_t>(std::abs(end_code - start_code)) + 1;
     if (s.points > kMaxSweepPoints) {
         return;

@@ -147,7 +147,7 @@ current (or last) job has finished.
 ```text
 FSWEEP F0=-300 F1=-700 SPEED=100
 → OK FSWEEP
-→ W <i> <focus_um> <fes>    one per focus DAC code, as they are measured
+→ W <i> <code> <focus_um> <fes>    one per focus DAC code, as they are measured
 → DONE FSWEEP <status> <points> <completed>
 ```
 

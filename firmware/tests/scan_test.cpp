@@ -1034,7 +1034,8 @@ static void protocol_servo_and_stream() {
     assert(s.replies.back() == "OK FSWEEP\n");
     s.finish();
     assert(s.replies.back() == "DONE FSWEEP 0 201 201\n");  // codes 1900..2100
-    assert(s.lines_starting("W ") == 201 && s.lines_starting("W 0 -463.") == 1);
+    assert(s.lines_starting("W ") == 201 && s.lines_starting("W 0 1900 -463.") == 1);
+    assert(s.lines_starting("W 200 2100 -512.") == 1);
 
     s.send("MOVE_ABS F=-488.4");  // code 2000: in focus
     s.finish();

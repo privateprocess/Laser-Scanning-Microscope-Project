@@ -155,6 +155,8 @@ public:
         Status status = Status::InvalidParameters;
         std::size_t points = 0;
         std::size_t completed = 0;
+        uint16_t start_code = 0;  // focus DAC code of point 0
+        int step = 1;             // code change per point (+1 or -1)
         std::unique_ptr<float[]> focus_um;  // [point]
         std::unique_ptr<float[]> fes;       // [point], mean raw FES count; NaN = not acquired
 

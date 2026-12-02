@@ -530,7 +530,8 @@ bool Commands::stream_records() {
         if (m_job.kind == Kind::Scan) {
             emit_pixel(Scanner::pixel_index(m_image, m_streamed));
         } else if (m_job.kind == Kind::Sweep) {
-            emit("W %lu %.9g %.9g\n", static_cast<unsigned long>(m_streamed),
+            const long code = m_sweep.start_code + m_sweep.step * static_cast<long>(m_streamed);
+            emit("W %lu %ld %.9g %.9g\n", static_cast<unsigned long>(m_streamed), code,
                  static_cast<double>(m_sweep.focus_um[m_streamed]),
                  static_cast<double>(m_sweep.fes[m_streamed]));
         }
