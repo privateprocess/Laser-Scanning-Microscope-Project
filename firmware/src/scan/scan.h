@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include "pico/mutex.h"
 #include "motion/conversions.h"
 #include "motion/motion_controller.h"
 #include "drivers/MCP3208.h"
@@ -30,6 +29,9 @@ public:
 
     static constexpr auto kTrackingChannel = drivers::MCP4922::Channel::A;
     static constexpr auto kFocusChannel = drivers::MCP4922::Channel::B;
+    // Written to both coils at startup: VREF/2 = 2.048 V, the driver board's
+    // mid reference, which is zero coil current (with gain x1).
+    static constexpr uint16_t kCoilZeroCurrentCode = 2048;
 
     using Calibration = motion::Calibration;
 
@@ -62,7 +64,8 @@ public:
         std::size_t max_result_bytes = 0;  // memory budget for one scan image
     };
 
-    // Positions in microns; NaN = unknown (coils are not driven until first set).
+    // Positions in microns; NaN = unknown or uncalibrated. Coils start at
+    // kCoilZeroCurrentCode.
     struct Position {
         double stage_x_um;
         double tracking_um;
@@ -138,6 +141,11 @@ public:
     Status move(const Move& move, Position& actual, const std::atomic<bool>* stop = nullptr);
     Status read_adc(uint16_t& raw, const std::atomic<bool>* stop = nullptr);
     Position position();  // last commanded position; call only while idle
+    // Re-sends the last coil codes. The DAC is powered by the driver board,
+    // so if the board comes on after the Pico, the DAC starts in shutdown;
+    // calling this regularly restores the commanded currents. Call only from
+    // the core that runs jobs, between jobs.
+    void refresh_coils();
 
     const motion::Conversions& conversions() const { return m_units; }
     bool busy();
@@ -176,11 +184,12 @@ private:
     std::optional<uint16_t> m_tracking_code;
     std::optional<uint16_t> m_focus_code;
 
-    // Guards the operation state below, which other cores may query/cancel.
-    mutex_t m_state_mutex;
-    bool m_busy = false;
-    bool m_cancel = false;
-    const std::atomic<bool>* m_external_stop = nullptr;
+    // Operation state, which other cores may query/cancel. Atomics rather than
+    // a mutex: cancelled() runs in every busy-wait, and constant locking there
+    // can starve the other core of the USB stack's lock (see io/commands.h).
+    std::atomic<bool> m_busy{false};
+    std::atomic<bool> m_cancel{false};
+    std::atomic<const std::atomic<bool>*> m_external_stop{nullptr};
 };
 
 }  // namespace scan

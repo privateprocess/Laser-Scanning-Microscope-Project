@@ -1,7 +1,10 @@
 // Laser scanning microscope firmware: USB CDC command server.
 //
 // Core 0 handles USB input/output (io::Commands::feed/poll); core 1 runs the
-// blocking hardware jobs (io::Commands::work). Nothing moves at startup.
+// blocking hardware jobs (io::Commands::work). At startup the stage stays put,
+// both coils go to zero current, and the on-board LED blinks twice. Between
+// jobs, core 1 re-sends the coil currents every 100 ms, so the driver board
+// can be switched on after the Pico (e.g. with USB left plugged in).
 // Protocol: io/README.md. Settings: microscope_config.h.
 #include <cstdio>
 #include "pico/multicore.h"
@@ -12,13 +15,35 @@
 
 namespace {
 
+constexpr uint32_t kCoilRefreshMs = 100;
+
 io::Commands* g_commands = nullptr;
+scan::Scanner* g_scanner = nullptr;
 
 void worker_core() {
+    absolute_time_t next_refresh = get_absolute_time();
     while (true) {
         g_commands->work();
+        if (time_reached(next_refresh)) {
+            g_scanner->refresh_coils();  // safe here: no job is running
+            next_refresh = make_timeout_time_ms(kCoilRefreshMs);
+        }
         tight_loop_contents();
     }
+}
+
+// Two short blinks: the firmware is running and the hardware is set up.
+void blink_started() {
+#ifdef PICO_DEFAULT_LED_PIN
+    gpio_init(PICO_DEFAULT_LED_PIN);
+    gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
+    for (int i = 0; i < 2; ++i) {
+        gpio_put(PICO_DEFAULT_LED_PIN, 1);
+        sleep_ms(150);
+        gpio_put(PICO_DEFAULT_LED_PIN, 0);
+        sleep_ms(150);
+    }
+#endif
 }
 
 void serial_write(void*, const char* line) {
@@ -36,7 +61,9 @@ int main() {
     static scan::Scanner scanner(microscope::scanner_config());
     static io::Commands commands(scanner, serial_write, nullptr);
     g_commands = &commands;
+    g_scanner = &scanner;
     multicore_launch_core1(worker_core);
+    blink_started();
 
     bool connected = false;
     while (true) {

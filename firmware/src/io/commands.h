@@ -45,9 +45,16 @@ private:
     Write m_write;
     void* m_context;
 
-    // Shared between cores, guarded by m_mutex (m_stop is atomic).
-    mutex_t m_mutex;
-    State m_state = State::Idle;
+    // Job handoff between the cores. Each change of m_state is made by one
+    // core only: core 0 sets Queued (after writing m_job) and Idle; core 1 sets
+    // Running and Ready (after writing the results). The atomic store/load
+    // publishes m_job and the results to the other core.
+    //
+    // Deliberately lock-free: core 1 checks m_state continuously while idle.
+    // When that check took a mutex, the constant locking on core 1 could
+    // starve core 0 of the USB stack's lock (RP2350 software spin locks are
+    // neighbouring bytes), and USB stopped responding.
+    std::atomic<State> m_state{State::Idle};
     Job m_job;
     std::atomic<bool> m_stop{false};
 

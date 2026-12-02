@@ -4,11 +4,13 @@ import io
 import math
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 import microscope
-from microscope import Image, Microscope, Position, ProtocolError, ScanInfo, Status
+from microscope import (DisconnectedError, Image, Microscope, Position, ProtocolError, ScanInfo,
+                        Status)
 
 
 class SerialFake:
@@ -176,6 +178,22 @@ class ProtocolTests(unittest.TestCase):
             scope.move_rel(sx=1, speed=100)
         self.assertEqual(len(serial.writes), 1)
 
+    def test_immediate_replies_use_the_short_timeout(self):
+        scope, _ = self.client('')
+        scope.timeout, scope.reply_timeout = 100, 0.01
+        start = time.monotonic()
+        for command in (scope.ping, scope.status, scope.position, scope.read_adc):
+            with self.assertRaises(TimeoutError):
+                command()
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_serial_errors_are_disconnects(self):
+        for method in ('read', 'write'):
+            scope, serial = self.client('PONG 2\n')
+            with patch.object(serial, method, side_effect=OSError(5, 'Input/output error')):
+                with self.assertRaises(DisconnectedError):
+                    scope.ping()
+
     def test_malformed_replies_are_protocol_errors(self):
         for reply in ['OK MOVE_ABS\nDONE MOVE_ABS zero SX=0 T=0 F=0\n',
                       'OK MOVE_ABS\nDONE MOVE_ABS 0 SX=x T=0 F=0\n',
@@ -257,10 +275,12 @@ class CliTests(unittest.TestCase):
 
 class FocusSweepTests(unittest.TestCase):
     def test_sweep_order_settling_and_quantized_distance(self):
-        transcript = ''.join(f'OK MOVE_ABS\nDONE MOVE_ABS 0 SX=0 T=nan F={position}\n'
-                             f'OK ADC\nDONE ADC 0 {raw} nan\n'
-                             for position, raw in [(0, 2000), (-499.878, 2100), (-1000, 2200),
-                                                   (-1000, 2210), (-499.878, 2110), (0, 2010)])
+        transcript = 'POS SX=0 T=nan F=-350.25\n'
+        transcript += ''.join(f'OK MOVE_ABS\nDONE MOVE_ABS 0 SX=0 T=nan F={position}\n'
+                              f'OK ADC\nDONE ADC 0 {raw} nan\n'
+                              for position, raw in [(0, 2000), (-499.878, 2100), (-1000, 2200),
+                                                    (-1000, 2210), (-499.878, 2110), (0, 2010)])
+        transcript += 'OK MOVE_ABS\nDONE MOVE_ABS 0 SX=0 T=nan F=-350.25\n'
         transport = SerialFake(transcript)
         scope = Microscope(transport=transport)
         events = []
@@ -273,16 +293,28 @@ class FocusSweepTests(unittest.TestCase):
         with patch.object(transport, 'write', side_effect=record_write), \
                 patch('microscope.time.sleep', side_effect=lambda delay: events.append(delay)):
             result = scope.sweep_focus(points=3, settle_s=0.2)
-        expected = []
+        expected = [b'POS\n']
         for f in [0, -500, -1000, -1000, -500, 0]:
             expected.extend([f'MOVE_ABS F={f}\n'.encode(), 0.2, b'ADC\n'])
+        expected.append(b'MOVE_ABS F=-350.25\n')  # back to where focus was before
         self.assertEqual(events, expected)
         self.assertEqual(result.outward, [(0, 2000), (-499.878, 2100), (-1000, 2200)])
         self.assertEqual(result.returning[-1], (0, 2010))
+        self.assertEqual(result.final_focus_um, -350.25)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'sweep.png'
             result.save_plot(path)
             self.assertTrue(path.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'))
+
+    def test_unset_focus_stays_at_start(self):
+        transcript = 'POS SX=0 T=nan F=nan\n' + ''.join(
+            f'OK MOVE_ABS\nDONE MOVE_ABS 0 SX=0 T=nan F={f}\nOK ADC\nDONE ADC 0 1 nan\n'
+            for f in [0, -1000, -1000, 0])
+        transport = SerialFake(transcript)
+        with patch('microscope.time.sleep'):
+            result = Microscope(transport=transport).sweep_focus(points=2)
+        self.assertEqual(transport.writes[-1], b'ADC\n')  # no return move
+        self.assertEqual(result.final_focus_um, 0)
 
     def test_failure_does_not_continue_or_return(self):
         for transcript, expected in [
@@ -290,7 +322,8 @@ class FocusSweepTests(unittest.TestCase):
             ('OK MOVE_ABS\nDONE MOVE_ABS 0 SX=0 T=nan F=0\nOK ADC\nDONE ADC 8 0 nan\n',
              [b'MOVE_ABS F=0\n', b'ADC\n']),
         ]:
-            transport = SerialFake(transcript)
+            transport = SerialFake('POS SX=0 T=nan F=-350\n' + transcript)
+            expected = [b'POS\n'] + expected
             with patch('microscope.time.sleep'), self.assertRaises(ProtocolError):
                 Microscope(transport=transport).sweep_focus(points=3)
             self.assertEqual(transport.writes, expected)
@@ -342,6 +375,26 @@ class InteractiveTests(unittest.TestCase):
             # STOP is sent and the session ends before the next command.
             self.assertEqual(transport.writes, [b'MOVE_REL SX=1 SPEED=100\n', b'STOP\n'])
             self.assertTrue(transport.closed)
+
+    def test_disconnect_ends_session_without_stop(self):
+        transport = SerialFake('')
+        scope = Microscope(transport=transport)
+        with patch.object(microscope, 'Microscope', return_value=scope), \
+                patch('builtins.input', side_effect=['adc', 'ping']), \
+                patch.object(scope, '_line', side_effect=DisconnectedError('gone')), \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            microscope.interactive('COM3')
+        self.assertEqual(transport.writes, [b'ADC\n'])
+        self.assertTrue(transport.closed)
+        self.assertIn('gone', output.getvalue())
+
+    def test_port_that_cannot_be_opened_is_reported(self):
+        with patch.object(microscope, 'Microscope', side_effect=DisconnectedError('in use')), \
+                patch('builtins.input') as prompt, \
+                patch('sys.stdout', new_callable=io.StringIO) as output:
+            microscope.interactive('COM3')
+        prompt.assert_not_called()
+        self.assertIn('in use', output.getvalue())
 
 
 class ImageTests(unittest.TestCase):

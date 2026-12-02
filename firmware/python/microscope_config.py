@@ -6,7 +6,10 @@ Command-line options and API arguments override these.
 from pathlib import Path
 
 SERIAL_PORT = None  # None asks at startup; or e.g. "/dev/ttyACM0" / "COM3"
+SERIAL_PORT = "/dev/ttyACM1"
+
 TIMEOUT_S = 300.0   # longest wait for one command (a large scan can take minutes)
+REPLY_TIMEOUT_S = 3.0  # wait for replies that should be immediate (PING, POS, OK ...)
 
 # Scratch output, ignored by git. Copy keepers to pictures/finals/.
 DATA_DIR = Path(__file__).resolve().parent / "data"

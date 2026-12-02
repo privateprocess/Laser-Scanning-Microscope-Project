@@ -44,6 +44,10 @@ class ProtocolError(RuntimeError):
     pass
 
 
+class DisconnectedError(ConnectionError):
+    """The serial port failed: unplugged, USB dropout, or the Pico stopped responding."""
+
+
 def _parse(convert, text: str):
     """Convert one reply field; malformed firmware output is a ProtocolError."""
     try:
@@ -65,7 +69,7 @@ def _number(value: float) -> str:
 
 @dataclass
 class Position:
-    """Commanded position in microns; NaN = unknown (coil not yet driven)."""
+    """Commanded position in microns; NaN = unknown or uncalibrated."""
     stage_x_um: float
     tracking_um: float
     focus_um: float
@@ -178,6 +182,7 @@ class FocusSweep:
     # (commanded focus µm, raw ADC count) for each leg.
     outward: list[tuple[float, int]]
     returning: list[tuple[float, int]]
+    final_focus_um: float = math.nan  # where focus was left afterwards
 
     def save_plot(self, path: str | Path, *, show: bool = False) -> None:
         """Plot both legs separately, which reveals any hysteresis."""
@@ -218,20 +223,38 @@ class Microscope:
     """
 
     def __init__(self, port: str | None = None, *, timeout: float = settings.TIMEOUT_S,
-                 transport=None):
+                 reply_timeout: float = settings.REPLY_TIMEOUT_S, transport=None):
+        """`timeout` bounds a whole command (a scan can take minutes);
+        `reply_timeout` bounds replies that should be immediate."""
         # `transport` lets tests substitute a fake serial port.
-        if timeout <= 0 or not math.isfinite(timeout):
-            raise ValueError("timeout must be positive and finite")
+        for value in (timeout, reply_timeout):
+            if value <= 0 or not math.isfinite(value):
+                raise ValueError("timeouts must be positive and finite")
         if transport is None:
             import serial
-            # The baud rate is ignored by USB CDC; any value works.
-            transport = serial.Serial(port, baudrate=115200, timeout=0.1, write_timeout=2)
+            try:
+                # Exclusive: a second program on the port would steal replies.
+                # The baud rate is ignored by USB CDC; any value works.
+                transport = serial.Serial(port, baudrate=115200, timeout=0.1, write_timeout=2,
+                                          exclusive=True)
+            except serial.SerialException as error:
+                if "lock" in str(error):
+                    raise DisconnectedError(f"{port} is in use by another program "
+                                            "(another prompt or IDLE session?)") from error
+                raise DisconnectedError(f"Cannot open {port}: {error}") from error
         self.serial = transport
         self.timeout = timeout
+        self.reply_timeout = reply_timeout
         self._buffer = bytearray()
         self._write_lock = threading.Lock()
 
     def close(self):
+        # Discard unsent output first: otherwise closing can block for up to
+        # 30 s waiting for a device that has stopped reading.
+        try:
+            self.serial.reset_output_buffer()
+        except (AttributeError, OSError):
+            pass
         self.serial.close()
 
     def __enter__(self):
@@ -248,7 +271,12 @@ class Microscope:
             raise ValueError("Command must be one ASCII line of at most 255 characters")
         data = (command + "\n").encode("ascii")
         with self._write_lock:
-            if self.serial.write(data) != len(data):
+            try:
+                written = self.serial.write(data)
+            except OSError as error:  # includes serial.SerialException and write timeouts
+                raise DisconnectedError(f"Lost the microscope while sending {command!r}: "
+                                        f"{error}") from error
+            if written != len(data):
                 raise ProtocolError("Partial serial write; motion state is unknown")
 
     def _line(self, deadline: float) -> str:
@@ -264,8 +292,13 @@ class Microscope:
             if len(self._buffer) > 512:
                 raise ProtocolError("Unterminated response")
             if time.monotonic() >= deadline:
-                raise TimeoutError("No reply before the deadline; the command was not retried")
-            self._buffer.extend(self.serial.read(max(1, min(getattr(self.serial, "in_waiting", 0), 256))))
+                raise TimeoutError("No reply before the deadline (is the microscope connected "
+                                   "and responding?); the command was not retried")
+            try:
+                waiting = getattr(self.serial, "in_waiting", 0)
+                self._buffer.extend(self.serial.read(max(1, min(waiting, 256))))
+            except OSError as error:  # includes serial.SerialException
+                raise DisconnectedError(f"Lost the microscope: {error}") from error
 
     def _expect(self, prefix: str, deadline: float) -> list[str]:
         """Return the fields after `prefix` in the next reply line."""
@@ -285,18 +318,21 @@ class Microscope:
     def _deadline(self) -> float:
         return time.monotonic() + self.timeout
 
+    def _reply_deadline(self) -> float:
+        """For replies the firmware sends at once: fail fast if it is not responding."""
+        return time.monotonic() + min(self.timeout, self.reply_timeout)
+
     def _action(self, command: str, kind: str) -> list[str]:
         """Send a hardware command; return the fields of its DONE line."""
         self.send(command)
-        deadline = self._deadline()
-        self._expect("OK " + kind, deadline)
-        return self._expect("DONE " + kind, deadline)
+        self._expect("OK " + kind, self._reply_deadline())
+        return self._expect("DONE " + kind, self._deadline())
 
     # ---- Commands ----
 
     def ping(self) -> int:
         self.send("PING")
-        fields = self._expect("PONG", self._deadline())
+        fields = self._expect("PONG", self._reply_deadline())
         if fields != [str(PROTOCOL_VERSION)]:
             raise ProtocolError(f"Firmware speaks protocol {' '.join(fields)!r}, "
                                 f"client expects {PROTOCOL_VERSION}; reflash the firmware")
@@ -305,14 +341,14 @@ class Microscope:
     def status(self) -> tuple[str, Status]:
         """(IDLE/BUSY/TRANSFER, configuration status)."""
         self.send("STATUS")
-        fields = self._expect("STATUS", self._deadline())
+        fields = self._expect("STATUS", self._reply_deadline())
         if len(fields) != 2 or fields[0] not in ("IDLE", "BUSY", "TRANSFER"):
             raise ProtocolError("Invalid STATUS response")
         return fields[0], _status(fields[1])
 
     def position(self) -> Position:
         self.send("POS")
-        return Position.parse(self._expect("POS", self._deadline()))
+        return Position.parse(self._expect("POS", self._reply_deadline()))
 
     def stop(self):
         """Request cancellation. The waiting call receives the DONE reply."""
@@ -321,7 +357,7 @@ class Microscope:
     def scan_timing(self) -> ScanTiming:
         """Timing diagnostic of the last scan (after a TIMING_OVERRUN)."""
         self.send("TIMING")
-        fields = self._expect("TIMING", self._deadline())
+        fields = self._expect("TIMING", self._reply_deadline())
         if len(fields) != 5 or fields[0] not in TIMING_STAGES:
             raise ProtocolError("Invalid TIMING response")
         values = [_parse(int, value) for value in fields[1:]]
@@ -365,16 +401,19 @@ class Microscope:
                     end_um: float = settings.FOCUS_SWEEP_END_UM,
                     points: int = settings.FOCUS_SWEEP_POINTS,
                     settle_s: float = settings.FOCUS_SWEEP_SETTLE_S) -> FocusSweep:
-        """Step focus start → end → start, reading the raw ADC at each point.
+        """Step focus start → end → start, reading the raw ADC at each point,
+        then move focus back to where it was before the sweep.
 
         `points` per leg, both endpoints included. Waits `settle_s` after each
-        move. Stops where it is on the first failure (no return to start).
+        move. If focus had never been set, it is left at `start_um`. Stops
+        where it is on the first failure (no return).
         """
         if (not math.isfinite(start_um) or not math.isfinite(end_um)
                 or start_um == end_um or not math.isfinite(end_um - start_um)
                 or not isinstance(points, int) or points < 2
                 or not math.isfinite(settle_s) or settle_s <= 0):
             raise ValueError("Use distinct finite endpoints, points >= 2, and settle > 0")
+        original_um = self.position().focus_um
         result = FocusSweep([], [])
         for indices, samples in ((range(points), result.outward),
                                  (range(points - 1, -1, -1), result.returning)):
@@ -387,6 +426,12 @@ class Microscope:
                 if status != Status.COMPLETED:
                     raise ProtocolError(f"Focus sweep ADC read failed: {status.name}")
                 samples.append((position.focus_um, raw))
+        result.final_focus_um = result.returning[-1][0]
+        if math.isfinite(original_um):
+            status, position = self.move_abs(f=original_um)
+            if status != Status.COMPLETED:
+                raise ProtocolError(f"Focus sweep return move failed: {status.name}")
+            result.final_focus_um = position.focus_um
         return result
 
     def start_scan(self, *, sx_extent_um: float, sx_step_um: float, t_extent_um: float,
@@ -410,7 +455,7 @@ class Microscope:
         if samples_per_point != 1:
             command += f" SAMPLES={samples_per_point}"
         self.send(command)
-        self._expect("OK SCAN", self._deadline())
+        self._expect("OK SCAN", self._reply_deadline())
 
     def wait_scan(self) -> ScanInfo:
         return ScanInfo.parse(self._expect("DONE SCAN", self._deadline()))
@@ -418,8 +463,8 @@ class Microscope:
     def fetch(self, *, max_points: int = settings.MAX_FETCH_POINTS) -> Image:
         """Download the last scan's image (complete or partial)."""
         self.send("FETCH")
+        info = ScanInfo.parse(self._expect("BEGIN", self._reply_deadline()))
         deadline = self._deadline()
-        info = ScanInfo.parse(self._expect("BEGIN", deadline))
         count = info.rows * info.columns
         if not info.rows or not info.columns or count > max_points:
             raise ProtocolError("Image exceeds permitted dimensions")
@@ -507,7 +552,7 @@ def _execute(scope: Microscope, args) -> None:
         print(scope.scan_timing())
     elif command == "stop":
         scope.stop()
-        scope._expect("OK STOP", scope._deadline())
+        scope._expect("OK STOP", scope._reply_deadline())
         print("STOP requested")
     elif command == "adc":
         print(scope.read_adc())
@@ -518,7 +563,7 @@ def _execute(scope: Microscope, args) -> None:
         result = scope.sweep_focus(start_um=args.start, end_um=args.end,
                                    points=args.points, settle_s=args.settle)
         result.save_plot(args.output, show=args.show)
-        print(f"Saved {args.output}; focus returned to {result.returning[-1][0]:g} µm")
+        print(f"Saved {args.output}; focus returned to {result.final_focus_um:g} µm")
     elif command == "scan":
         scope.start_scan(sx_extent_um=args.sx_extent_um, sx_step_um=args.sx_step_um,
                          t_extent_um=args.t_extent_um, t_step_um=args.t_step_um,
@@ -546,7 +591,7 @@ def interactive(port: str | None = None, *, timeout: float = settings.TIMEOUT_S)
 
     Uses the configured port, or asks for one. Ctrl-C, a timeout or an
     unexpected reply sends STOP and ends the session, so a late reply can't be
-    mistaken for the next command's.
+    mistaken for the next command's. A lost connection ends it too.
     """
     if port is None:
         port = settings.SERIAL_PORT
@@ -559,7 +604,12 @@ def interactive(port: str | None = None, *, timeout: float = settings.TIMEOUT_S)
         print("No serial port specified.")
         return
     parser = _parser(interactive=True)
-    with Microscope(port, timeout=timeout) as scope:
+    try:
+        scope = Microscope(port, timeout=timeout)
+    except DisconnectedError as error:
+        print(error)
+        return
+    with scope:
         print(f"Connected to {port}. Type help for commands; quit to disconnect.")
         try:
             while True:
@@ -591,9 +641,14 @@ def interactive(port: str | None = None, *, timeout: float = settings.TIMEOUT_S)
                     if not str(error).startswith("ERR "):
                         raise
                     print(error)  # rejected before anything started
+        except DisconnectedError as error:
+            print(f"{error}\nSession closed; check the USB connection, then start a new one.")
         except (KeyboardInterrupt, TimeoutError, ProtocolError) as error:
-            scope.stop()
-            print(f"STOP requested; closing session. {error}")
+            try:
+                scope.stop()
+                print(f"STOP requested; closing session. {error}")
+            except DisconnectedError:
+                print(f"Closing session; the microscope is not reachable. {error}")
 
 
 def main():
@@ -604,12 +659,15 @@ def main():
     if args.command is None:
         interactive(args.port, timeout=args.timeout)
         return
-    with Microscope(args.port, timeout=args.timeout) as scope:
-        try:
-            _execute(scope, args)
-        except (KeyboardInterrupt, TimeoutError):
-            scope.stop()
-            raise
+    try:
+        with Microscope(args.port, timeout=args.timeout) as scope:
+            try:
+                _execute(scope, args)
+            except (KeyboardInterrupt, TimeoutError):
+                scope.stop()
+                raise
+    except DisconnectedError as error:
+        sys.exit(f"Error: {error}")
 
 
 if __name__ == "__main__":

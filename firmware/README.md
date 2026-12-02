@@ -12,7 +12,8 @@ sample and records its signal, plus a Python client that drives it over USB.
 
 Axes are named by actuator (stage X/Y/Z for the stepper stage, tracking/focus
 for the coils) so more stage axes can be added without renaming anything.
-Core 0 handles USB, and core 1 runs the hardware jobs. Nothing moves at power-up.
+Core 0 handles USB, and core 1 runs the hardware jobs. At power-up the stage stays
+put, both coils are set to zero current, and the Pico's LED blinks twice.
 
 ## Layout
 
@@ -101,6 +102,12 @@ Zigzag showed direction-dependent offsets (hysteresis) between rows.
 
 ## Hardware notes
 
+- **Power-up:** leave the Pico's USB cable plugged in and switch only the
+  driver board's supply. The Pico stays powered by USB, and core 1 re-sends the
+  coil currents every 100 ms between jobs, so a board that comes on later gets
+  zero (or the last commanded) coil current within 0.1 s. Don't power the
+  driver board while the Pico is unpowered: R3/R4 pull GP5/GP6 up to the
+  board's 5 V and back-power the Pico, which has caused bad boots.
 - The MCP4922 runs at VDD = 5 V, so its datasheet minimum logic-high is
   0.7 × VDD = 3.5 V. The Pico drives 3.3 V. It has worked so far, but it is
   outside the specification. If DAC writes ever look flaky, add a level

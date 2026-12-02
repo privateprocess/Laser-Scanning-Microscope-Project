@@ -4,14 +4,15 @@ USB CDC serial, ASCII, one command per line. Fields are separated by spaces or
 tabs, and lines are terminated by LF, CR or CRLF. Lines can be at most 255
 bytes. Overlong lines, or lines with control characters, are discarded in full
 and answered with `ERR LINE`. `READY 2` is sent when the host opens the port.
-Nothing moves at startup.
+At startup the stage stays put and both coils are set to zero current (DAC
+code 2048), so `T` and `F` start at the calibrated position for that code.
 
 ## Axes
 
 | Key | Axis | Hardware | Position |
 | --- | --- | --- | --- |
 | `SX` | Stage X | TMC2209 stepper | Absolute: power-on = 0; limited to the configured range (±6000 µm) |
-| `T` | Tracking | MCP4922 channel A → tracking coil | Absolute DAC position; unknown (`nan`) until first set |
+| `T` | Tracking | MCP4922 channel A → tracking coil | Absolute DAC position; starts at zero current (code 2048) |
 | `F` | Focus | MCP4922 channel B → focus coil | Same as tracking |
 
 Arguments are `KEY=value` pairs in any order. Numbers accept decimal or
@@ -64,8 +65,6 @@ MOVE_REL SX=-10 T=2.5 SPEED=100   offsets from the current position
   the stage moves at a constant speed with no ramp (1–30000 pulses/s). The
   command returns after every moved axis has settled (`tracking_flyback_settle_s`,
   `focus_settle_s`, `stage_x_settle_s`). A settling time of 0 means no wait.
-- `MOVE_REL` of T or F before that coil has been set returns status 11
-  (position unknown).
 - `DONE` reports the position afterwards, including after a failure or `STOP`.
   If a move was interrupted, that is how far the stage actually went.
 
@@ -105,6 +104,7 @@ SCAN SX=<extent> SX_STEP=<um> T=<extent> T_STEP=<um> HZ=<rows/s> SPEED=<um/s> [O
 - `SAMPLES` is the number of ADC readings averaged per pixel, or −1 for as many
   as fit. It doesn't change the sweep rate.
 - `HZ` is rows per second while sampling. Moves, flyback and settling add time.
+  **Keep `HZ` at 3 or below.** The firmware doesn't enforce this limit.
 - The whole rectangle must fit the tracking calibration and the stage range.
 - `final_sx_um` is stage X's offset from the scan start (0 after a return).
   `motor_late` is 1 if the step timing slipped.
@@ -157,7 +157,7 @@ the motor, park the coils or turn off the laser. **It is not an emergency stop.*
 | 8 | `CANCELLED` | `STOP` or disconnect |
 | 9 | `MOTOR_DIAGNOSTIC` | TMC2209 DIAG pin went high |
 | 10 | `MOTOR_REJECTED` | The stepper driver refused the move |
-| 11 | `POSITION_UNKNOWN` | Relative coil move before the coil was first set |
+| 11 | `POSITION_UNKNOWN` | Relative coil move from an unknown position (not expected: coils are set at startup) |
 
 ## Python client
 
@@ -186,14 +186,22 @@ Commands are `ping`, `status`, `pos`, `timing`, `stop`, `adc`, `move-abs`,
 `move-rel`, `scan` and `focus-sweep`.
 
 - `scan` takes its six numbers positionally: SX extent, SX step, T extent,
-  T step, rows/s, and stage speed. Its options are `--origin`, `--no-return`,
+  T step, rows/s (3 at most), and stage speed. Its options are `--origin`, `--no-return`,
   `--samples-per-point`, `--output file.csv`, `--no-csv` and `--image file.png`.
 - `focus-sweep` steps focus from `--start` to `--end` and back, reading the raw
   ADC at each point, and saves a plot of both legs, which shows hysteresis.
+  Afterwards focus returns to where it was before the sweep (or stays at
+  `--start` if it had never been set).
 
 Each command finishes before the next prompt. Ctrl-C, a timeout or an
 unexpected reply sends `STOP` and closes the session. Nothing is retried
 automatically.
+
+The client opens the port exclusively, so a second session fails at once with
+"in use by another program". Replies that should be immediate (`PONG`, `POS`,
+`OK ...`) time out after `REPLY_TIMEOUT_S` (3 s); a `DONE` can take up to
+`TIMEOUT_S`. A lost connection (USB dropout, unplugged) ends the session with
+a `DisconnectedError`; start a new session once the Pico is back.
 
 Default outputs go to `python/data/`, which git ignores. Copy results worth
 keeping to `pictures/finals/`.

@@ -60,8 +60,9 @@ inline scan::Scanner::Config scanner_config() {
     // Measured: one ADC read takes ~46 us end to end (25 us on the wire).
     config.io_margin_s = 0.000070;
 
-    config.max_result_bytes = 256 * 1024;  // RP2350 has 520 KiB RAM in total
+    config.max_result_bytes = 400 * 1024;  // RP2350 has 520 KiB RAM in total
     return config;
 }
+
 
 }  // namespace microscope

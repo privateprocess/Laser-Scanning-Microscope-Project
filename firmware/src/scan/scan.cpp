@@ -51,7 +51,6 @@ absolute_time_t later(absolute_time_t a, absolute_time_t b) {
 
 Scanner::Scanner(const Config& config)
     : m_config(config), m_units(config.calibration, config.stage_x_motor.microsteps) {
-    mutex_init(&m_state_mutex);
     // Validate before touching any GPIO/SPI, so a bad config cannot drive pins.
     if (!valid_config()) {
         return;
@@ -66,6 +65,14 @@ Scanner::Scanner(const Config& config)
     m_adc.reset(new (std::nothrow) drivers::MCP3208(config.adc));
     m_configuration_status =
         m_stage_x && m_dac && m_adc ? Status::Completed : Status::AllocationFailed;
+    if (m_configuration_status == Status::Completed) {
+        // Start both coils at zero current. Left in its power-on shutdown
+        // state, the DAC's 500 kOhm output load unbalances the driver board's
+        // current pump and the coils draw an uncontrolled current.
+        m_dac->write_dual(kCoilZeroCurrentCode, kCoilZeroCurrentCode);
+        m_tracking_code = kCoilZeroCurrentCode;
+        m_focus_code = kCoilZeroCurrentCode;
+    }
 }
 
 bool Scanner::valid_config() const {
@@ -200,44 +207,35 @@ const char* Scanner::status_name(Status status) {
 // ---------------------------------------------------------------------------
 
 bool Scanner::busy() {
-    mutex_enter_blocking(&m_state_mutex);
-    const bool value = m_busy;
-    mutex_exit(&m_state_mutex);
-    return value;
+    return m_busy.load();
 }
 
 void Scanner::cancel() {
-    mutex_enter_blocking(&m_state_mutex);
-    if (m_busy) {
-        m_cancel = true;
+    // A cancel that races with the end of an operation is harmless: the next
+    // operation clears m_cancel when it begins.
+    if (m_busy.load()) {
+        m_cancel.store(true);
     }
-    mutex_exit(&m_state_mutex);
 }
 
 bool Scanner::cancelled() {
-    mutex_enter_blocking(&m_state_mutex);
-    const bool value = m_cancel || (m_external_stop && m_external_stop->load());
-    mutex_exit(&m_state_mutex);
-    return value;
+    const std::atomic<bool>* stop = m_external_stop.load();
+    return m_cancel.load() || (stop && stop->load());
 }
 
 bool Scanner::begin_operation(const std::atomic<bool>* stop) {
-    mutex_enter_blocking(&m_state_mutex);
-    const bool was_busy = m_busy;
-    if (!was_busy) {
-        m_busy = true;
-        m_cancel = false;
-        m_external_stop = stop;
+    bool was_busy = false;
+    if (!m_busy.compare_exchange_strong(was_busy, true)) {
+        return false;
     }
-    mutex_exit(&m_state_mutex);
-    return !was_busy;
+    m_cancel.store(false);
+    m_external_stop.store(stop);
+    return true;
 }
 
 void Scanner::end_operation() {
-    mutex_enter_blocking(&m_state_mutex);
-    m_external_stop = nullptr;
-    m_busy = false;
-    mutex_exit(&m_state_mutex);
+    m_external_stop.store(nullptr);
+    m_busy.store(false);
 }
 
 // Busy-wait until `deadline`, returning early on cancellation or motor DIAG.
@@ -270,6 +268,12 @@ bool Scanner::stage_x_in_range(int64_t pulses) const {
 void Scanner::write_tracking(uint16_t code) {
     m_dac->write(kTrackingChannel, code);
     m_tracking_code = code;
+}
+
+void Scanner::refresh_coils() {
+    if (m_configuration_status == Status::Completed && m_tracking_code && m_focus_code) {
+        m_dac->write_dual(*m_tracking_code, *m_focus_code);
+    }
 }
 
 Scanner::Position Scanner::position() {

@@ -113,9 +113,7 @@ bool parse_fields(char** args, unsigned count, Field (&fields)[N]) {
 }  // namespace
 
 Commands::Commands(Scanner& scanner, Write write, void* context)
-    : m_scanner(scanner), m_write(write), m_context(context) {
-    mutex_init(&m_mutex);
-}
+    : m_scanner(scanner), m_write(write), m_context(context) {}
 
 void Commands::emit(const char* format, ...) {
     char text[192];
@@ -142,10 +140,7 @@ const char* Commands::name(Kind kind) {
 }
 
 bool Commands::job_pending() {
-    mutex_enter_blocking(&m_mutex);
-    const bool pending = m_state != State::Idle;
-    mutex_exit(&m_mutex);
-    return pending;
+    return m_state.load() != State::Idle;
 }
 
 // ---------------------------------------------------------------------------
@@ -329,19 +324,14 @@ void Commands::command(char* line) {
 }
 
 void Commands::submit(const Job& job) {
-    mutex_enter_blocking(&m_mutex);
-    const bool accepted = m_state == State::Idle && !m_transfer;
-    if (accepted) {
-        m_job = job;
-        m_stop.store(false);
-        m_state = State::Queued;
-    }
-    mutex_exit(&m_mutex);
-    if (accepted) {
-        emit("OK %s\n", name(job.kind));
-    } else {
+    if (m_state.load() != State::Idle || m_transfer) {
         emit("ERR BUSY\n");
+        return;
     }
+    m_job = job;  // core 1 doesn't read m_job until it sees Queued
+    m_stop.store(false);
+    m_state.store(State::Queued);
+    emit("OK %s\n", name(job.kind));
 }
 
 // ---------------------------------------------------------------------------
@@ -349,14 +339,11 @@ void Commands::submit(const Job& job) {
 // ---------------------------------------------------------------------------
 
 void Commands::work() {
-    mutex_enter_blocking(&m_mutex);
-    if (m_state != State::Queued) {
-        mutex_exit(&m_mutex);
+    if (m_state.load() != State::Queued) {
         return;
     }
     const Job job = m_job;
-    m_state = State::Running;
-    mutex_exit(&m_mutex);
+    m_state.store(State::Running);
 
     switch (job.kind) {
         case Kind::Scan:
@@ -375,9 +362,7 @@ void Commands::work() {
             break;
     }
 
-    mutex_enter_blocking(&m_mutex);
-    m_state = State::Ready;  // the mutex also publishes the results to core 0
-    mutex_exit(&m_mutex);
+    m_state.store(State::Ready);  // also publishes the results to core 0
 }
 
 // ---------------------------------------------------------------------------
@@ -392,12 +377,10 @@ void Commands::emit_scan_summary(const char* prefix) {
 }
 
 void Commands::poll() {
-    mutex_enter_blocking(&m_mutex);
-    const bool ready = m_state == State::Ready;
+    const bool ready = m_state.load() == State::Ready;
     if (ready) {
-        m_state = State::Idle;
+        m_state.store(State::Idle);
     }
-    mutex_exit(&m_mutex);
 
     // Only this core submits jobs, so the results cannot change while they
     // are being reported.

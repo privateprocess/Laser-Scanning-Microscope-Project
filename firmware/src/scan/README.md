@@ -11,7 +11,7 @@ raster scans, moves and ADC reads. Every operation is blocking and exclusive. Th
 auto image = scanner.scan({
     .stage_x_extent_um = 25, .stage_x_step_um = 2.5,
     .tracking_extent_um = 100, .tracking_step_um = 5,
-    .sweep_hz = 5, .stage_x_speed_um_s = 100,
+    .sweep_hz = 3, .stage_x_speed_um_s = 100,   // keep sweep_hz <= 3
     .origin = Scanner::Origin::Center,
     .return_to_origin = true,
     .samples_per_point = 8,   // -1 = as many as fit

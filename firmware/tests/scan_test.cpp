@@ -159,19 +159,29 @@ static void configuration_entry_point() {
     assert(initialized == 0 && events.empty()); // making settings performs no IO
     Scanner configured(c);
     assert(configured.configuration_status() == Status::Completed);
+    // Startup zeroes both coil currents, so T and F start at known positions.
+    assert(events.size() == 2 && events[0].kind == 'D' && events[1].kind == 'D');
+    assert(dac_codes[0] == Scanner::kCoilZeroCurrentCode && dac_codes[1] == Scanner::kCoilZeroCurrentCode);
+    assert(std::isfinite(configured.position().tracking_um) && std::isfinite(configured.position().focus_um));
+    // A refresh re-sends the commanded codes (restores a DAC that powered up late).
+    events.clear(); dac_codes[0] = dac_codes[1] = 0;
+    configured.refresh_coils();
+    assert(events.size() == 2 && dac_codes[0] == Scanner::kCoilZeroCurrentCode &&
+           dac_codes[1] == Scanner::kCoilZeroCurrentCode);
+    events.clear();
     // The real stage range is +/-6 mm around the power-on position.
     Scanner::Move beyond; beyond.stage_x_um = 6000.5; beyond.stage_x_speed_um_s = 1000;
     Position where{};
     assert(configured.move(beyond, where) == Status::InvalidParameters && events.empty());
     beyond.stage_x_um = -6000.5;
     assert(configured.move(beyond, where) == Status::InvalidParameters && events.empty());
-    reset(); Scanner unconfigured(Scanner::Config{});
+    reset(); Scanner unconfigured(Scanner::Config{}); events.clear();
     assert(unconfigured.configuration_status() == Status::InvalidConfiguration);
     assert(initialized == 0 && events.empty());
 }
 
 static void raster_and_conversions() {
-    reset(); Scanner scanner(config());
+    reset(); Scanner scanner(config()); events.clear();
     assert(scanner.configuration_status() == Status::Completed);
     uint16_t code; int32_t pulses;
     assert(tracking_code_of(scanner, -500, code) && code == 0);
@@ -211,22 +221,22 @@ static void raster_and_conversions() {
 
 static void invalid_inputs_have_no_motion() {
     reset(); auto c = config(); c.adc.spi = spi0;
-    Scanner invalid(c);
+    Scanner invalid(c); events.clear();
     assert(initialized == 0 && invalid.scan(parameters()).status == Status::InvalidConfiguration);
     c = config(); c.stage_x_motor.pin_en = c.dac.pin_cs;
-    Scanner conflict(c); assert(initialized == 0);
+    Scanner conflict(c); events.clear(); assert(initialized == 0);
     c = config(); c.calibration.signal_per_count = 0;
-    Scanner uncalibrated(c);
+    Scanner uncalibrated(c); events.clear();
     assert(uncalibrated.configuration_status() == Status::Completed);
     assert(uncalibrated.scan(parameters()).status == Status::InvalidConfiguration);
     c = config(); c.max_result_bytes = 59; // 3*3 Z + 3 X + 3 Y = 60 bytes
-    Scanner limited(c);
+    Scanner limited(c); events.clear();
     assert(limited.scan(parameters()).status == Status::MemoryLimit);
     assert(events.empty());
     c = config(); c.max_result_bytes = 60;
-    Scanner exact(c); assert(exact.scan(parameters()).completed());
+    Scanner exact(c); events.clear(); assert(exact.scan(parameters()).completed());
     events.clear();
-    Scanner scanner(config());
+    Scanner scanner(config()); events.clear();
     auto p = parameters(); p.sweep_hz = 1e9;
     assert(scanner.scan(p).status == Status::InvalidParameters);
     p = parameters(); p.tracking_step_um = 0.01;
@@ -243,7 +253,7 @@ static void invalid_inputs_have_no_motion() {
     assert(scanner.scan(p).status == Status::InvalidParameters);
     assert(events.empty());
     c = config(); c.stage_x_min_um = -0.6; c.stage_x_max_um = 0.6;
-    Scanner rounded_limit(c);
+    Scanner rounded_limit(c); events.clear();
     p = parameters(); p.stage_x_extent_um = 0.6; p.stage_x_step_um = 0.6;
     // Nearest pulse would reach 0.625 um, outside the configured travel bound.
     assert(rounded_limit.scan(p).status == Status::InvalidParameters);
@@ -251,7 +261,7 @@ static void invalid_inputs_have_no_motion() {
 }
 
 static void negative_y_and_endpoints() {
-    reset(); Scanner scanner(config()); auto p = parameters();
+    reset(); Scanner scanner(config()); events.clear(); auto p = parameters();
     p.tracking_step_um = 6; p.stage_x_extent_um = -1.4; p.origin = Scanner::Origin::BottomRight;
     auto r = scanner.scan(p);
     assert(r.completed() && r.rows == 3 && r.columns == 4);
@@ -263,7 +273,7 @@ static void negative_y_and_endpoints() {
 }
 
 static void cancellation_busy_and_faults() {
-    reset(); Scanner scanner(config());
+    reset(); Scanner scanner(config()); events.clear();
     adc_hook = [&] {
         assert(scanner.busy());
         assert(scanner.scan(parameters()).status == Status::Busy);
@@ -297,7 +307,7 @@ static void physical_origins() {
     for (const auto& test : cases) {
         for (int direction : {1, -1}) {
             reset(); auto c = config(); c.tracking_origin_um = 7;
-            Scanner scanner(c); auto p = parameters();
+            Scanner scanner(c); events.clear(); auto p = parameters();
             p.origin = test.origin; p.stage_x_extent_um *= direction;
             auto r = scanner.scan(p);
             assert(r.completed());
@@ -319,23 +329,23 @@ static void physical_origins() {
         }
     }
     reset(); auto c = config(); c.tracking_origin_um = 490;
-    Scanner near_edge(c); auto p = parameters(); p.origin = O::BottomLeft;
+    Scanner near_edge(c); events.clear(); auto p = parameters(); p.origin = O::BottomLeft;
     assert(near_edge.scan(p).status == Status::InvalidParameters);
     assert(events.empty()); // origin fits DAC, rectangle doesn't
 
     reset(); c = config(); c.stage_x_min_um = -0.5; c.stage_x_max_um = 0.5;
-    Scanner limited(c); p = parameters(); p.origin = O::Center;
+    Scanner limited(c); events.clear(); p = parameters(); p.origin = O::Center;
     assert(limited.scan(p).status == Status::InvalidParameters);
     assert(events.empty()); // initial backwards move would exceed travel limit
 
-    reset(); Scanner cancelled(config());
+    reset(); Scanner cancelled(config()); events.clear();
     loop_hook = [&] { if (pins[16]) { cancelled.cancel(); } };
     auto stopped = cancelled.scan(p);
     assert(stopped.status == Status::Cancelled && stopped.samples_acquired == 0);
     close(stopped.final_stage_x_um, -0.3125);
     assert(std::isnan(stopped.signal[0]) && !pins[16]);
 
-    reset(); Scanner truncated(config()); p = parameters(); p.origin = O::Center;
+    reset(); Scanner truncated(config()); events.clear(); p = parameters(); p.origin = O::Center;
     p.tracking_extent_um = 23; p.stage_x_extent_um = 1.5;
     auto partial_grid = truncated.scan(p);
     assert(partial_grid.completed() && partial_grid.columns == 3 && partial_grid.rows == 3);
@@ -356,7 +366,7 @@ static void return_to_origin() {
     using O = Scanner::Origin;
     for (O origin : {O::Center, O::BottomLeft, O::BottomRight, O::TopLeft, O::TopRight}) {
         for (int direction : {1, -1}) {
-            reset(); Scanner scanner(config()); auto p = parameters();
+            reset(); Scanner scanner(config()); events.clear(); auto p = parameters();
             p.origin = origin; p.stage_x_extent_um *= direction; p.return_to_origin = true;
             // Repeat on the same hardware state to detect center drift.
             for (int repeat = 0; repeat < 2; ++repeat) {
@@ -385,7 +395,7 @@ static void return_to_origin() {
             }
         }
     }
-    reset(); Scanner scanner(config()); auto p = parameters();
+    reset(); Scanner scanner(config()); events.clear(); auto p = parameters();
     p.return_to_origin = true; p.origin = O::Center; p.stage_x_extent_um = 1.5;
     auto rounded = scanner.scan(p);
     assert(rounded.completed() && physical_x_pulses == 0); // return from actual rounded endpoint
@@ -400,7 +410,7 @@ static void interrupted_return() {
     // return pulse. Preserve the full image and report the actual partial Y.
     for (bool diagnostic : {false, true}) {
         for (bool during_motion : {false, true}) {
-            reset(); Scanner scanner(config()); auto p = parameters();
+            reset(); Scanner scanner(config()); events.clear(); auto p = parameters();
             p.return_to_origin = true; // BottomLeft: final acquisition position = 4 pulses
             if (during_motion) {
                 loop_hook = [&] {
@@ -425,7 +435,7 @@ static void interrupted_return() {
             for (unsigned i = 0; i < 9; ++i) { assert(std::isfinite(r.signal[i])); }
         }
     }
-    reset(); Scanner scanner(config()); auto p = parameters(); p.return_to_origin = true;
+    reset(); Scanner scanner(config()); events.clear(); auto p = parameters(); p.return_to_origin = true;
     // A timing error during acquisition must not trigger the optional return.
     adc_hook = [&] { if (adc_reads == 4) { clock_us += 1000000; } };
     auto failed = scanner.scan(p);
@@ -434,7 +444,7 @@ static void interrupted_return() {
 }
 
 static void commands_and_manual_motion() {
-    reset(); Scanner scanner(config());
+    reset(); Scanner scanner(config()); events.clear();
     std::vector<std::string> replies;
     auto write = [](void* context, const char* line) {
         static_cast<std::vector<std::string>*>(context)->emplace_back(line);
@@ -446,7 +456,13 @@ static void commands_and_manual_motion() {
         return text.compare(0, prefix.size(), prefix) == 0;
     };
     send("PING\r\n"); assert(replies.back() == "PONG 2\n");
-    send("POS\n"); assert(replies.back() == "POS SX=0 T=nan F=nan\n");  // coils not yet driven
+    // Coils start at zero current, a known position.
+    const uint16_t zero = Scanner::kCoilZeroCurrentCode;
+    const double t_zero = tracking_um_of(scanner, zero);
+    char start[96];
+    std::snprintf(start, sizeof(start), "SX=0 T=%.17g F=%.17g\n", t_zero,
+                  scanner.conversions().dac_um(Axis::Focus, zero));
+    send("POS\n"); assert(replies.back() == std::string("POS ") + start);
     for (const char* bad : {"MOVE_ABS", "MOVE_ABS SX=1", "MOVE_ABS T=1 SPEED=100",
                             "MOVE_ABS SX=nan SPEED=100", "MOVE_ABS T=1 T=2", "MOVE_ABS Q=1",
                             "MOVE_ABS T", "MOVE_ABS T=", "MOVE_REL 1 2 3", "ADC 1", "POS 1",
@@ -460,11 +476,14 @@ static void commands_and_manual_motion() {
     send("MOVE_REL SX=10 SPEED=100\n"); assert(replies.back() == "OK MOVE_REL\n");
     send("MOVE_ABS F=10\n"); assert(replies.back() == "ERR BUSY\n");
     send("STOP\n"); finish();
-    assert(replies.back() == "DONE MOVE_REL 8 SX=0 T=nan F=nan\n" && physical_x_pulses == 0);
+    assert(replies.back() == std::string("DONE MOVE_REL 8 ") + start && physical_x_pulses == 0);
 
-    // Relative coil moves need a known starting position.
+    // Relative coil moves work from the startup position.
     send("MOVE_REL T=5\n"); finish();
-    assert(replies.back() == "DONE MOVE_REL 11 SX=0 T=nan F=nan\n" && events.empty());
+    uint16_t t_rel;
+    assert(tracking_code_of(scanner, t_zero + 5, t_rel));
+    assert(starts_with(replies.back(), "DONE MOVE_REL 0 SX=0 T=") && dac_codes[0] == t_rel &&
+           dac_codes[1] == zero);
 
     send("MOVE_ABS SX=10 T=-100 F=-200 SPEED=100\n"); finish();
     assert(starts_with(replies.back(), "DONE MOVE_ABS 0 SX=10 T=") && physical_x_pulses == 32);
@@ -535,7 +554,7 @@ static Scanner::Config timing_config() {
 static void separate_flyback_settling() {
     reset(); auto c = timing_config();
     c.tracking_flyback_settle_s = 0.00500025; // rounded UP to 5001 us
-    Scanner scanner(c); auto p = parameters();
+    Scanner scanner(c); events.clear(); auto p = parameters();
     p.sweep_hz = 1000.0 / 3; p.stage_x_speed_um_s = 1000;
     p.samples_per_point = -1;
     auto r = scanner.scan(p);
@@ -562,7 +581,7 @@ static void separate_flyback_settling() {
     // MOVE may travel across all of Y, so it also uses full-span settling even
     // when the scan's small-step delay is unset. Y/Z and X waits overlap.
     reset(); c.tracking_step_settle_s = 0;
-    Scanner manual(c); Position xyz{};
+    Scanner manual(c); events.clear(); Position xyz{};
     assert(move_xyz(manual, 0, 500, -100, 100, xyz) == Status::Completed);
     const auto move_delay = clock_us - events.back().time;
     assert(move_delay >= 2 + 5001 && move_delay < 5100);
@@ -571,7 +590,7 @@ static void separate_flyback_settling() {
     // no sample from that row is acquired after the interruption.
     for (bool fault : {false, true}) {
         reset(); c = timing_config(); c.tracking_flyback_settle_s = 0.005;
-        Scanner interrupted(c);
+        Scanner interrupted(c); events.clear();
         loop_hook = [&] {
             unsigned count = 0; uint64_t last_write = 0;
             for (const auto& e : events) {
@@ -590,12 +609,12 @@ static void separate_flyback_settling() {
     for (double delay : {-1.0, std::numeric_limits<double>::quiet_NaN(),
                          std::numeric_limits<double>::infinity(), UINT32_MAX / 1e6 + 1}) {
         reset(); c = config(); c.tracking_flyback_settle_s = delay;
-        Scanner invalid(c);
+        Scanner invalid(c); events.clear();
         assert(invalid.configuration_status() == Status::InvalidConfiguration);
         assert(initialized == 0 && events.empty());
     }
     reset(); c = config(); c.tracking_flyback_settle_s = 0;
-    Scanner unset(c);
+    Scanner unset(c); events.clear();
     assert(unset.configuration_status() == Status::Completed);
     assert(unset.scan(p).status == Status::InvalidConfiguration);
     assert(events.empty());
@@ -614,7 +633,7 @@ static void zigzag_scanning() {
                 reset(); auto c = timing_config();
                 c.sweep_pattern = Scanner::SweepPattern::Zigzag;
                 c.tracking_flyback_settle_s = 0.005;
-                Scanner scanner(c); auto p = parameters();
+                Scanner scanner(c); events.clear(); auto p = parameters();
                 p.origin = Scanner::Origin::Center;
                 p.stage_x_extent_um = direction * static_cast<double>(rows - 1) * p.stage_x_step_um;
                 p.tracking_extent_um = y_extent; p.return_to_origin = true;
@@ -656,7 +675,7 @@ static void zigzag_scanning() {
     // high-Y cell is committed; unfinished lower-Y cells must remain NaN.
     for (bool fault : {false, true}) {
         reset(); auto c = timing_config(); c.sweep_pattern = Scanner::SweepPattern::Zigzag;
-        Scanner scanner(c); auto p = parameters(); p.samples_per_point = 3;
+        Scanner scanner(c); events.clear(); auto p = parameters(); p.samples_per_point = 3;
         p.return_to_origin = true;
         adc_hook = [&] {
             if (adc_reads == 14) {
@@ -671,7 +690,7 @@ static void zigzag_scanning() {
         close(r.final_stage_x_um, 0.625); // no automatic return after interruption
     }
     reset(); auto c = config(); c.sweep_pattern = static_cast<Scanner::SweepPattern>(99);
-    Scanner invalid(c);
+    Scanner invalid(c); events.clear();
     assert(invalid.configuration_status() == Status::InvalidConfiguration);
     assert(initialized == 0 && events.empty());
 }
@@ -680,7 +699,7 @@ static void averaged_sampling() {
     // 1000 us dwell, 100 us settling, 12 us DAC budget, 10 us tail:
     // 878 us settled window, 35 us/read => maximum 25 readings.
     for (int requested : {1, 2, 3, 25, -1}) {
-        reset(); Scanner scanner(timing_config()); auto p = parameters();
+        reset(); Scanner scanner(timing_config()); events.clear(); auto p = parameters();
         p.stage_x_extent_um = 0; p.sweep_hz = 1000.0 / 3; p.samples_per_point = requested;
         const unsigned n = requested == -1 ? 25 : requested;
         // Vary raw readings within each pixel to verify fractional means, not
@@ -711,7 +730,7 @@ static void averaged_sampling() {
         assert(reads[n] - writes[1] >= planned_offset - 1 &&
                reads[n] - writes[1] <= planned_offset);
     }
-    reset(); Scanner scanner(timing_config()); auto p = parameters();
+    reset(); Scanner scanner(timing_config()); events.clear(); auto p = parameters();
     p.stage_x_extent_um = p.tracking_extent_um = 0; p.sweep_hz = 1000; p.samples_per_point = 3;
     adc_value = [] { const uint16_t values[] = {0, 1, 4095}; return values[(adc_reads - 1) % 3]; };
     auto r = scanner.scan(p);
@@ -723,17 +742,17 @@ static void averaged_sampling() {
 
 static void averaging_validation_and_deadlines() {
     for (int count : {0, -2, INT32_MIN, 26, INT32_MAX}) {
-        reset(); Scanner scanner(timing_config()); auto p = parameters();
+        reset(); Scanner scanner(timing_config()); events.clear(); auto p = parameters();
         p.sweep_hz = 1000.0 / 3; p.samples_per_point = count;
         assert(scanner.scan(p).status == Status::InvalidParameters && events.empty());
     }
     for (double margin : {0.0, -1.0, 5000.0, std::numeric_limits<double>::quiet_NaN(),
                           std::numeric_limits<double>::infinity()}) {
-        reset(); auto c = timing_config(); c.io_margin_s = margin; Scanner scanner(c);
+        reset(); auto c = timing_config(); c.io_margin_s = margin; Scanner scanner(c); events.clear();
         assert(scanner.configuration_status() == Status::InvalidConfiguration && initialized == 0);
     }
     // Actual SPI rate matters even if the requested rate was higher.
-    reset(); Scanner slower(timing_config()); fake_spi[1].baud = 500000;
+    reset(); Scanner slower(timing_config()); events.clear(); fake_spi[1].baud = 500000;
     auto p = parameters(); p.sweep_hz = 1000.0 / 3; p.samples_per_point = 25;
     assert(slower.scan(p).status == Status::InvalidParameters && events.empty());
     p.samples_per_point = -1;
@@ -741,7 +760,7 @@ static void averaging_validation_and_deadlines() {
 
     // Interrupt during the SECOND averaged pixel: preserve the first only.
     for (bool diagnostic : {false, true}) {
-        reset(); Scanner scanner(timing_config()); p = parameters(); p.samples_per_point = 3;
+        reset(); Scanner scanner(timing_config()); events.clear(); p = parameters(); p.samples_per_point = 3;
         p.return_to_origin = true;
         adc_hook = [&] { if (adc_reads == 5) {
             if (diagnostic) { pins[19] = true; } else { scanner.cancel(); }
@@ -753,7 +772,7 @@ static void averaging_validation_and_deadlines() {
         assert(!scanner.busy() && physical_x_pulses == 0);
     }
     // Overlong read is discarded; no catch-up read/write or automatic return.
-    reset(); Scanner late(timing_config()); p = parameters(); p.samples_per_point = 3;
+    reset(); Scanner late(timing_config()); events.clear(); p = parameters(); p.samples_per_point = 3;
     extra_adc_delay = 11;
     auto failed = late.scan(p);
     assert(failed.status == Status::TimingOverrun && failed.samples_acquired == 0);
@@ -763,7 +782,7 @@ static void averaging_validation_and_deadlines() {
     assert(adc_reads == 1 && std::isnan(failed.signal[0]) && events.size() == 2);
 
     // Late DAC update cannot be followed by sampling before it has settled.
-    reset(); Scanner late_dac(timing_config());
+    reset(); Scanner late_dac(timing_config()); events.clear();
     adc_hook = [&] { if (adc_reads == 3) { extra_dac_delay = 20; } };
     auto dac_failed = late_dac.scan(p);
     assert(dac_failed.status == Status::TimingOverrun && dac_failed.samples_acquired == 1);
@@ -771,7 +790,7 @@ static void averaging_validation_and_deadlines() {
     assert(adc_reads == 3 && std::isnan(dac_failed.signal[1]));
 
     // Scheduling stall before a read: abort instead of squeezing the samples.
-    reset(); Scanner stalled(timing_config());
+    reset(); Scanner stalled(timing_config()); events.clear();
     loop_hook = [&] { if (clock_us == 1000) { clock_us += 100000; } };
     auto scheduling_failed = stalled.scan(p);
     assert(scheduling_failed.status == Status::TimingOverrun && adc_reads == 1 &&
@@ -780,7 +799,7 @@ static void averaging_validation_and_deadlines() {
 
     // Large legal time/count products exercise 64-bit deadline interpolation
     // without simulating hours of acquisition: cancel on the second read.
-    reset(); Scanner wide(timing_config()); p = parameters();
+    reset(); Scanner wide(timing_config()); events.clear(); p = parameters();
     p.stage_x_extent_um = p.tracking_extent_um = 0; p.sweep_hz = 1e6 / UINT32_MAX; p.samples_per_point = -1;
     adc_hook = [&] { if (adc_reads == 2) { wide.cancel(); } };
     auto long_scan = wide.scan(p);
@@ -790,7 +809,7 @@ static void averaging_validation_and_deadlines() {
 static void measured_adc_overhead_budget() {
     reset(); auto c = timing_config(); c.tracking_step_settle_s = 0.005;
     c.io_margin_s = 0.000050; // reproduce the budget chosen for the 46 us observation
-    Scanner scanner(c); auto p = parameters();
+    Scanner scanner(c); events.clear(); auto p = parameters();
     p.stage_x_extent_um = 0; p.tracking_extent_um = 500; p.origin = Scanner::Origin::Center;
     p.sweep_hz = 3; p.samples_per_point = -1;
     // Model the reported 46 us end-to-end read: 25 us wire/CS + 21 us overhead.
@@ -808,7 +827,7 @@ static void measured_adc_overhead_budget() {
 
 static void point_setup_before_deadline() {
     for (bool single : {true, false}) {
-        reset(); Scanner scanner(timing_config()); auto p = parameters();
+        reset(); Scanner scanner(timing_config()); events.clear(); auto p = parameters();
         p.stage_x_extent_um = 0; p.tracking_extent_um = single ? 0 : 20;
         p.sweep_hz = single ? 1000 : 1000.0 / 3;
         // Reproduce 13 us of schedule setup with a 10 us lateness allowance.
@@ -822,7 +841,7 @@ static void point_setup_before_deadline() {
         if (!single) { assert(writes[2] - writes[1] == 1000); }
     }
     // A real missed transition must still fail before issuing the next DAC code.
-    reset(); Scanner scanner(timing_config()); auto p = parameters(); p.stage_x_extent_um = 0;
+    reset(); Scanner scanner(timing_config()); events.clear(); auto p = parameters(); p.stage_x_extent_um = 0;
     p.sweep_hz = 1000.0 / 3;
     bool injected = false;
     loop_hook = [&] { if (adc_reads == 1 && !injected) { injected = true; clock_us += 2000; } };
@@ -832,7 +851,7 @@ static void point_setup_before_deadline() {
 }
 
 static void averaging_commands() {
-    reset(); Scanner scanner(timing_config()); std::vector<std::string> replies;
+    reset(); Scanner scanner(timing_config()); events.clear(); std::vector<std::string> replies;
     io::Commands commands(scanner, [](void* context, const char* line) {
         static_cast<std::vector<std::string>*>(context)->emplace_back(line);
     }, &replies);
@@ -876,7 +895,7 @@ static void averaging_commands() {
 static void calibration_before_scan() {
     reset(); auto c = config(); c.calibration.signal_per_count = 0;
     c.tracking_step_settle_s = c.stage_x_settle_s = c.stage_x_min_um = c.stage_x_max_um = 0;
-    Scanner scanner(c);
+    Scanner scanner(c); events.clear();
     assert(scanner.configuration_status() == Status::Completed);
     double actual = 0;
     assert(set_focus(scanner, -100) == Status::Completed);
@@ -889,7 +908,7 @@ static void calibration_before_scan() {
 static void independent_dac_calibrations() {
     using Axis = motion::Conversions::DacAxis;
     reset(); auto long_focus_settle = config(); long_focus_settle.focus_settle_s = 0.0004;
-    Scanner scanner(long_focus_settle);
+    Scanner scanner(long_focus_settle); events.clear();
     const auto& units = scanner.conversions();
     uint16_t y_code, z_code;
     assert(units.dac_code(Axis::Tracking, 0, y_code) && y_code == 2048);
@@ -925,7 +944,7 @@ static void independent_dac_calibrations() {
     for (double endpoint : {0.0, std::numeric_limits<double>::quiet_NaN(),
                              std::numeric_limits<double>::infinity()}) {
         reset(); c = config(); c.calibration.focus.full_scale_um = endpoint;
-        Scanner uncalibrated(c);
+        Scanner uncalibrated(c); events.clear();
         assert(uncalibrated.configuration_status() == Status::Completed);
         assert(set_focus(uncalibrated, 0) == Status::InvalidConfiguration);
         assert(move_xyz(uncalibrated, 1, 0, 0, 100, xyz) == Status::InvalidConfiguration);
@@ -934,7 +953,7 @@ static void independent_dac_calibrations() {
         assert(uncalibrated.scan(parameters()).completed());
     }
     reset(); c = config(); c.focus_settle_s = 0;
-    Scanner unsettled(c);
+    Scanner unsettled(c); events.clear();
     assert(set_focus(unsettled, -10) == Status::Completed);  // no wait needed
     assert(unsettled.scan(parameters()).completed());       // scans don't use focus
 }
@@ -944,7 +963,7 @@ static void inverted_x_axis() {
     for (bool forward : {true, false}) {
         reset(); auto c = config(); c.calibration.stage_x_dir = forward;
         c.stage_x_min_um = -1000; c.stage_x_max_um = 1000;
-        Scanner scanner(c);
+        Scanner scanner(c); events.clear();
         assert(scanner.configuration_status() == Status::Completed);
         const int sign = forward ? 1 : -1;
         int32_t pulses = 0; uint32_t rate = 0;
@@ -992,7 +1011,7 @@ static void inverted_x_axis() {
     }
     for (double travel : {-500.0, 0.0, std::numeric_limits<double>::infinity()}) {
         reset(); auto c = config(); c.calibration.stage_x_um_per_revolution = travel;
-        Scanner scanner(c);
+        Scanner scanner(c); events.clear();
         assert(scanner.configuration_status() == Status::InvalidConfiguration && initialized == 0);
     }
 }
