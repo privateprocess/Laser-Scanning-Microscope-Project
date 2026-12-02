@@ -20,10 +20,12 @@ add_executable(firmware
     motion/conversions.cpp
     motion/motion_controller.cpp
     scan/scan.cpp
+    servo/focus_servo.cpp
 )
-target_link_libraries(firmware PRIVATE microscope_drivers pico_multicore pico_sync)
+target_link_libraries(firmware PRIVATE microscope_drivers pico_multicore pico_sync hardware_sync)
 set_source_files_properties(main.cpp io/commands.cpp motion/conversions.cpp
-    motion/motion_controller.cpp scan/scan.cpp PROPERTIES COMPILE_OPTIONS "${MICROSCOPE_WARNINGS}")
+    motion/motion_controller.cpp scan/scan.cpp servo/focus_servo.cpp
+    PROPERTIES COMPILE_OPTIONS "${MICROSCOPE_WARNINGS}")
 
 pico_set_program_name(firmware "firmware")
 pico_set_program_version(firmware "0.1")

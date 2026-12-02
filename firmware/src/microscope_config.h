@@ -57,8 +57,24 @@ inline scan::Scanner::Config scanner_config() {
     config.tracking_flyback_settle_s = 0.2;
     config.focus_settle_s = 0.0001;           // estimate
     config.stage_x_settle_s = 0.001;          // estimate
-    // Measured: one ADC read takes ~46 us end to end (25 us on the wire).
-    config.io_margin_s = 0.000070;
+    // Lateness allowed at each scan deadline. Must exceed one sampler tick
+    // (~52 us: a ~46 us ADC read plus a DAC write), which can preempt the scan.
+    config.io_margin_s = 0.000120;
+
+    // ---- FES sampler and focus servo ---------------------------------------
+    // The sampler reads the FES (adc_channel) at this rate from a timer
+    // interrupt on core 1, and runs the servo while locked. ~26 % of core 1 at
+    // 5 kHz. Pixels average every sample in their window.
+    config.sampler_hz = 5000.0;
+    // Servo output limits. Narrow these to keep the lens off the sample.
+    config.focus_servo_min_um = -1000.0;
+    config.focus_servo_max_um = 0.0;
+    // Lock lost after this many ticks off the S-curve or at a limit (10 ms).
+    config.focus_lost_ticks = 50;
+    // Starting gains; tune live with SERVO (the web UI suggests values from a
+    // focus sweep). Zero gains hold focus where it was locked.
+    config.focus_gains = {.kp = 0.0f, .ki = 0.0f, .kd = 0.0f,
+                          .setpoint = 2048.0f, .lost = 0.0f, .sign = 1};
 
     config.max_result_bytes = 400 * 1024;  // RP2350 has 520 KiB RAM in total
     return config;

@@ -12,6 +12,9 @@ namespace scan {
 namespace {
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+constexpr float kFloatNaN = std::numeric_limits<float>::quiet_NaN();
+constexpr double kMinSamplerHz = 100.0;
+constexpr double kMaxSamplerHz = 20000.0;
 
 bool positive(double value) { return std::isfinite(value) && value > 0.0; }
 
@@ -43,6 +46,11 @@ absolute_time_t later(absolute_time_t a, absolute_time_t b) {
     return absolute_time_diff_us(a, b) >= 0 ? b : a;
 }
 
+bool finite_gains(const servo::FocusServo::Gains& g) {
+    return std::isfinite(g.kp) && std::isfinite(g.ki) && std::isfinite(g.kd) &&
+           std::isfinite(g.setpoint) && std::isfinite(g.lost) && g.lost >= 0.0f;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -63,16 +71,38 @@ Scanner::Scanner(const Config& config)
     m_stage_x.reset(new (std::nothrow) motion::MotionController(config.stage_x_motor));
     m_dac.reset(new (std::nothrow) drivers::MCP4922(config.dac));
     m_adc.reset(new (std::nothrow) drivers::MCP3208(config.adc));
-    m_configuration_status =
-        m_stage_x && m_dac && m_adc ? Status::Completed : Status::AllocationFailed;
-    if (m_configuration_status == Status::Completed) {
-        // Start both coils at zero current. Left in its power-on shutdown
-        // state, the DAC's 500 kOhm output load unbalances the driver board's
-        // current pump and the coils draw an uncontrolled current.
-        m_dac->write_dual(kCoilZeroCurrentCode, kCoilZeroCurrentCode);
-        m_tracking_code = kCoilZeroCurrentCode;
-        m_focus_code = kCoilZeroCurrentCode;
+    if (!m_stage_x || !m_dac || !m_adc) {
+        m_configuration_status = Status::AllocationFailed;
+        return;
     }
+
+    servo::FocusServo::Config servo_config;
+    servo_config.channel = config.adc_channel;
+    servo_config.period_us = static_cast<uint32_t>(std::lround(1e6 / config.sampler_hz));
+    servo_config.min_code = 0;
+    servo_config.max_code = drivers::MCP4922::kMaxCode;
+    uint16_t a = 0;
+    uint16_t b = 0;
+    if (m_units.dac_code(DacAxis::Focus, config.focus_servo_min_um, a) &&
+        m_units.dac_code(DacAxis::Focus, config.focus_servo_max_um, b)) {
+        servo_config.min_code = std::min(a, b);
+        servo_config.max_code = std::max(a, b);
+    }
+    servo_config.lost_ticks = config.focus_lost_ticks;
+    servo_config.gains = config.focus_gains;
+    m_servo.reset(new (std::nothrow)
+                      servo::FocusServo(*m_adc, *m_dac, servo_config, kCoilZeroCurrentCode));
+    if (!m_servo) {
+        m_configuration_status = Status::AllocationFailed;
+        return;
+    }
+    m_configuration_status = Status::Completed;
+
+    // Start both coils at zero current. Left in its power-on shutdown state,
+    // the DAC's 500 kOhm output load unbalances the driver board's current
+    // pump and the coils draw an uncontrolled current.
+    m_servo->set_coils(kCoilZeroCurrentCode, kCoilZeroCurrentCode);
+    m_tracking_code.store(kCoilZeroCurrentCode);
 }
 
 bool Scanner::valid_config() const {
@@ -99,8 +129,8 @@ bool Scanner::valid_config() const {
     }
 
     // Tracking must be calibrated and increase with code (the scan grid relies
-    // on it). An uncalibrated focus only disables focus moves; a zero signal
-    // slope only disables scanning.
+    // on it). An uncalibrated focus only disables focus moves and the lock; a
+    // zero signal slope only disables scanning.
     if (!positive(k.tracking.full_scale_um - k.tracking.zero_scale_um)) {
         return false;
     }
@@ -122,20 +152,35 @@ bool Scanner::valid_config() const {
         return false;
     }
 
+    // Sampler and servo.
+    if (!std::isfinite(c.sampler_hz) || c.sampler_hz < kMinSamplerHz ||
+        c.sampler_hz > kMaxSamplerHz || c.focus_lost_ticks == 0 || !finite_gains(c.focus_gains)) {
+        return false;
+    }
+    if (m_units.dac_calibrated(DacAxis::Focus)) {
+        uint16_t code;
+        if (!(c.focus_servo_min_um < c.focus_servo_max_um) ||
+            !m_units.dac_code(DacAxis::Focus, c.focus_servo_min_um, code) ||
+            !m_units.dac_code(DacAxis::Focus, c.focus_servo_max_um, code)) {
+            return false;
+        }
+    }
+
     // Power-on position (0) must lie inside the stage range.
     if (!std::isfinite(c.stage_x_min_um) || !std::isfinite(c.stage_x_max_um) ||
         c.stage_x_min_um > 0.0 || c.stage_x_max_um < 0.0) {
         return false;
     }
 
-    // Even a one-point image needs one float each for X, tracking and signal.
-    if (c.max_result_bytes < 3 * sizeof(float)) {
+    // Even a one-point image needs one float each for X, tracking, signal and focus.
+    if (c.max_result_bytes < 4 * sizeof(float)) {
         return false;
     }
 
     // Image values are stored as float; make sure none can overflow.
     const double bound = std::numeric_limits<float>::max();
     if (std::abs(k.tracking.zero_scale_um) > bound || std::abs(k.tracking.full_scale_um) > bound ||
+        std::abs(k.focus.zero_scale_um) > bound || std::abs(k.focus.full_scale_um) > bound ||
         std::abs(c.stage_x_min_um) > bound || std::abs(c.stage_x_max_um) > bound) {
         return false;
     }
@@ -172,6 +217,10 @@ bool Scanner::valid_config() const {
     return true;
 }
 
+bool Scanner::start_sampler() {
+    return m_servo && m_servo->start();
+}
+
 const char* Scanner::timing_stage_name(TimingStage stage) {
     switch (stage) {
         case TimingStage::None: return "none";
@@ -198,6 +247,8 @@ const char* Scanner::status_name(Status status) {
         case Status::MotorDiagnostic: return "motor DIAG asserted";
         case Status::MotorRejected: return "motor rejected move";
         case Status::PositionUnknown: return "position unknown";
+        case Status::FocusLost: return "focus lock lost";
+        case Status::FocusLocked: return "focus is locked";
     }
     return "unknown";
 }
@@ -254,7 +305,7 @@ Scanner::Status Scanner::wait_until(absolute_time_t deadline) {
 }
 
 // ---------------------------------------------------------------------------
-// Moves and readings
+// Coils, lock and readings
 // ---------------------------------------------------------------------------
 
 bool Scanner::stage_x_in_range(int64_t pulses) const {
@@ -266,13 +317,38 @@ bool Scanner::stage_x_in_range(int64_t pulses) const {
 }
 
 void Scanner::write_tracking(uint16_t code) {
+    servo::Critical critical;
     m_dac->write(kTrackingChannel, code);
-    m_tracking_code = code;
+    m_tracking_code.store(code);
 }
 
 void Scanner::refresh_coils() {
-    if (m_configuration_status == Status::Completed && m_tracking_code && m_focus_code) {
-        m_dac->write_dual(*m_tracking_code, *m_focus_code);
+    if (m_configuration_status != Status::Completed || m_tracking_code.load() < 0) {
+        return;
+    }
+    servo::Critical critical;
+    const auto tracking = static_cast<uint16_t>(m_tracking_code.load());
+    if (m_servo->locked()) {
+        m_dac->write(kTrackingChannel, tracking);  // the servo keeps writing focus
+    } else {
+        m_dac->write_dual(tracking, m_servo->focus_code());
+    }
+}
+
+Scanner::Status Scanner::lock_focus() {
+    if (m_configuration_status != Status::Completed) {
+        return m_configuration_status;
+    }
+    if (!m_units.dac_calibrated(DacAxis::Focus) || !m_servo->running()) {
+        return Status::InvalidConfiguration;
+    }
+    m_servo->lock();
+    return Status::Completed;
+}
+
+void Scanner::unlock_focus() {
+    if (m_servo) {
+        m_servo->unlock();
     }
 }
 
@@ -282,14 +358,42 @@ Scanner::Position Scanner::position() {
         return p;
     }
     p.stage_x_um = m_units.stage_x_um(m_stage_x->position_pulses());
-    if (m_tracking_code) {
-        p.tracking_um = m_units.dac_um(DacAxis::Tracking, *m_tracking_code);
+    const int32_t tracking = m_tracking_code.load();
+    if (tracking >= 0) {
+        p.tracking_um = m_units.dac_um(DacAxis::Tracking, tracking);
     }
-    if (m_focus_code) {
-        p.focus_um = m_units.dac_um(DacAxis::Focus, *m_focus_code);
-    }
+    p.focus_um = m_units.dac_um(DacAxis::Focus, m_servo->focus_code());
     return p;
 }
+
+Scanner::Status Scanner::read_adc(uint16_t& raw, const std::atomic<bool>* stop) {
+    if (!begin_operation(stop)) {
+        return Status::Busy;
+    }
+    Status status = m_configuration_status;
+    if (status == Status::Completed) {
+        status = check_interrupts();
+    }
+    if (status == Status::Completed) {
+        if (m_servo->running()) {
+            // Wait for a fresh reading rather than returning a stale one.
+            const uint32_t seen = m_servo->ticks();
+            while (m_servo->ticks() == seen && status == Status::Completed) {
+                status = check_interrupts();
+            }
+            raw = m_servo->last_fes();
+        } else {
+            servo::Critical critical;
+            raw = m_adc->read(m_config.adc_channel);
+        }
+    }
+    end_operation();
+    return status;
+}
+
+// ---------------------------------------------------------------------------
+// Moves
+// ---------------------------------------------------------------------------
 
 Scanner::Status Scanner::move_stage_x_to(int32_t target, uint32_t pps) {
     const auto is_cancelled = [](void* self) { return static_cast<Scanner*>(self)->cancelled(); };
@@ -311,8 +415,8 @@ Scanner::Status Scanner::move(const Move& request, Position& actual, const std::
     Status status = m_configuration_status;
 
     // Resolve each requested axis to a hardware target, without moving anything.
-    auto dac_target = [&](DacAxis axis, std::optional<double> value,
-                          const std::optional<uint16_t>& current, std::optional<uint16_t>& code) {
+    auto dac_target = [&](DacAxis axis, std::optional<double> value, int32_t current,
+                          std::optional<uint16_t>& code) {
         if (!value || status != Status::Completed) {
             return;
         }
@@ -322,11 +426,11 @@ Scanner::Status Scanner::move(const Move& request, Position& actual, const std::
         }
         double target = *value;
         if (request.relative) {
-            if (!current) {
+            if (current < 0) {
                 status = Status::PositionUnknown;
                 return;
             }
-            target += m_units.dac_um(axis, *current);
+            target += m_units.dac_um(axis, current);
         }
         uint16_t result;
         if (!m_units.dac_code(axis, target, result)) {
@@ -336,8 +440,13 @@ Scanner::Status Scanner::move(const Move& request, Position& actual, const std::
         code = result;
     };
     std::optional<uint16_t> tracking_code, focus_code;
-    dac_target(DacAxis::Tracking, request.tracking_um, m_tracking_code, tracking_code);
-    dac_target(DacAxis::Focus, request.focus_um, m_focus_code, focus_code);
+    if (status == Status::Completed) {
+        dac_target(DacAxis::Tracking, request.tracking_um, m_tracking_code.load(), tracking_code);
+        dac_target(DacAxis::Focus, request.focus_um, m_servo->focus_code(), focus_code);
+        if (focus_code && m_servo->locked()) {
+            status = Status::FocusLocked;
+        }
+    }
 
     int32_t stage_target = 0;
     uint32_t pps = 0;
@@ -364,22 +473,25 @@ Scanner::Status Scanner::move(const Move& request, Position& actual, const std::
     if (status == Status::Completed) {
         // Coils first (latched together when both move), then the stage.
         auto settled = get_absolute_time();
-        if (tracking_code && focus_code) {
-            m_dac->write_dual(*tracking_code, *focus_code);  // A = tracking, B = focus
+        if (focus_code) {
+            const auto tracking = tracking_code.value_or(
+                static_cast<uint16_t>(std::max<int32_t>(m_tracking_code.load(), 0)));
+            if (!m_servo->set_coils(tracking, *focus_code)) {
+                status = Status::FocusLocked;  // locked since the check above
+            } else {
+                m_tracking_code.store(tracking);
+            }
         } else if (tracking_code) {
-            m_dac->write(kTrackingChannel, *tracking_code);
-        } else if (focus_code) {
-            m_dac->write(kFocusChannel, *focus_code);
+            write_tracking(*tracking_code);
         }
-        if (tracking_code) {
-            m_tracking_code = tracking_code;
+        if (status == Status::Completed && tracking_code) {
             settled = later(settled, delayed_by_us(get_absolute_time(), m_tracking_flyback_settle_us));
         }
-        if (focus_code) {
-            m_focus_code = focus_code;
+        if (status == Status::Completed && focus_code) {
             settled = later(settled, delayed_by_us(get_absolute_time(), m_focus_settle_us));
         }
-        if (request.stage_x_um && stage_target != m_stage_x->position_pulses()) {
+        if (status == Status::Completed && request.stage_x_um &&
+            stage_target != m_stage_x->position_pulses()) {
             status = move_stage_x_to(stage_target, pps);
             settled = later(settled, delayed_by_us(get_absolute_time(), m_stage_x_settle_us));
         }
@@ -392,19 +504,11 @@ Scanner::Status Scanner::move(const Move& request, Position& actual, const std::
     return status;
 }
 
-Scanner::Status Scanner::read_adc(uint16_t& raw, const std::atomic<bool>* stop) {
-    if (!begin_operation(stop)) {
-        return Status::Busy;
-    }
-    Status status = m_configuration_status;
-    if (status == Status::Completed) {
-        status = check_interrupts();
-    }
-    if (status == Status::Completed) {
-        raw = m_adc->read(m_config.adc_channel);
-    }
-    end_operation();
-    return status;
+uint64_t Scanner::dac_budget_us() const {
+    // 16 clocks (+1 us LDAC pulse) per DAC write, at the rate the SDK chose.
+    const double dac_hz = spi_get_baudrate(m_config.dac.spi);
+    return static_cast<uint64_t>(std::ceil(16e6 / dac_hz)) + (m_config.dac.pin_ldac >= 0 ? 1 : 0) +
+           m_io_margin_us;
 }
 
 // ---------------------------------------------------------------------------
@@ -413,28 +517,50 @@ Scanner::Status Scanner::read_adc(uint16_t& raw, const std::atomic<bool>* stop) 
 
 Scanner::Result Scanner::scan(const Parameters& parameters, const std::atomic<bool>* stop) {
     Result result;
-    if (!begin_operation(stop)) {
-        result.status = Status::Busy;
-        return result;
-    }
-    if (m_configuration_status != Status::Completed) {
-        result.status = m_configuration_status;
-    } else {
-        result = run(parameters);
-    }
-    end_operation();
+    scan(parameters, result, nullptr, stop);
     return result;
 }
 
-Scanner::Result Scanner::run(const Parameters& p) {
-    Result r;  // status defaults to InvalidParameters for the early returns
+void Scanner::scan(const Parameters& parameters, Result& out, std::atomic<std::size_t>* progress,
+                   const std::atomic<bool>* stop) {
+    if (!begin_operation(stop)) {
+        out = {};
+        out.status = Status::Busy;
+        return;
+    }
+    out = {};  // free the previous image first: two don't fit in RAM
+    if (progress) {
+        progress->store(0);
+    }
+    if (m_configuration_status != Status::Completed) {
+        out.status = m_configuration_status;
+    } else {
+        run(parameters, out, progress);
+    }
+    end_operation();
+}
+
+std::size_t Scanner::pixel_index(const Result& result, std::size_t acquired) {
+    if (result.columns == 0) {
+        return 0;
+    }
+    const std::size_t row = acquired / result.columns;
+    std::size_t column = acquired % result.columns;
+    if (result.zigzag && row % 2 != 0) {
+        column = result.columns - 1 - column;
+    }
+    return row * result.columns + column;
+}
+
+void Scanner::run(const Parameters& p, Result& r, std::atomic<std::size_t>* progress) {
+    r.status = Status::InvalidParameters;  // for the early returns
 
     // --- Configuration needed for scanning ----------------------------------
     if (!m_units.signal_calibrated() || !positive(m_config.tracking_step_settle_s) ||
         !positive(m_config.tracking_flyback_settle_s) || !positive(m_config.stage_x_settle_s) ||
-        !stage_x_enabled()) {
+        !stage_x_enabled() || !m_servo->running()) {
         r.status = Status::InvalidConfiguration;
-        return r;
+        return;
     }
 
     // --- Parameter validation -------------------------------------------------
@@ -446,17 +572,16 @@ Scanner::Result Scanner::run(const Parameters& p) {
         case Origin::TopRight:
             break;
         default:
-            return r;
+            return;
     }
     if (!std::isfinite(p.tracking_extent_um) || p.tracking_extent_um < 0.0 ||
         !std::isfinite(p.stage_x_extent_um) || !positive(p.tracking_step_um) ||
-        !positive(p.stage_x_step_um) || !positive(p.sweep_hz) || !positive(p.stage_x_speed_um_s) ||
-        (p.samples_per_point != -1 && p.samples_per_point < 1)) {
-        return r;
+        !positive(p.stage_x_step_um) || !positive(p.sweep_hz) || !positive(p.stage_x_speed_um_s)) {
+        return;
     }
     uint32_t pps = 0;
     if (!m_units.stage_x_rate(p.stage_x_speed_um_s, pps)) {
-        return r;
+        return;
     }
 
     // --- Geometry ---------------------------------------------------------------
@@ -481,7 +606,7 @@ Scanner::Result Scanner::run(const Parameters& p) {
     uint16_t first_code, last_code;
     if (!m_units.dac_code(DacAxis::Tracking, t_start, first_code) ||
         !m_units.dac_code(DacAxis::Tracking, t_end, last_code)) {
-        return r;
+        return;
     }
     const auto& tracking = m_config.calibration.tracking;
     const double tracking_lsb =
@@ -489,75 +614,57 @@ Scanner::Result Scanner::run(const Parameters& p) {
     if ((height > 0 && p.tracking_step_um < tracking_lsb) ||
         (width > 0 && p.stage_x_step_um < std::abs(m_units.um_per_pulse()))) {
         r.status = Status::ResolutionTooFine;
-        return r;
+        return;
     }
 
-    // Memory: rows + columns + rows * columns floats must fit the budget.
+    // Memory: rows + columns + 2 * rows * columns floats must fit the budget.
     const std::size_t capacity = m_config.max_result_bytes / sizeof(float);
     if (!point_count(height, p.tracking_step_um, capacity, r.columns) ||
         !point_count(width, p.stage_x_step_um, capacity, r.rows) ||
         r.columns > capacity - r.rows ||
-        r.rows > (capacity - r.columns - r.rows) / r.columns) {
+        r.rows > (capacity - r.columns - r.rows) / (2 * r.columns)) {
         r.status = Status::MemoryLimit;
-        return r;
+        return;
     }
 
     // --- Timing plan (integer microseconds, fixed before acquisition) ---------
-    // Each point's dwell: DAC write | step settling | ADC window | margin.
-    // Budgets use the SPI rates the SDK actually chose.
-    const double adc_hz = spi_get_baudrate(m_config.adc.spi);
-    const double dac_hz = spi_get_baudrate(m_config.dac.spi);
-    if (adc_hz <= 0 || dac_hz <= 0) {
-        r.status = Status::InvalidConfiguration;
-        return r;
-    }
-    // 24 clocks + 1 us CS-high per ADC read; 16 clocks (+1 us LDAC pulse) per DAC write.
-    const uint64_t adc_budget = static_cast<uint64_t>(std::ceil(24e6 / adc_hz)) + 1 + m_io_margin_us;
-    const uint64_t dac_budget = static_cast<uint64_t>(std::ceil(16e6 / dac_hz)) +
-                                (m_config.dac.pin_ldac >= 0 ? 1 : 0) + m_io_margin_us;
+    // Each point: DAC write | step settling | sampling window (to the point end).
+    const uint64_t dac_budget = dac_budget_us();
     const uint64_t sampling_offset = dac_budget + m_tracking_step_settle_us;
-    const uint64_t reserved = sampling_offset + m_io_margin_us;
+    const uint64_t period = m_servo->period_us();
 
     const double row_period_us = 1e6 / p.sweep_hz;
     const double slot_us = row_period_us / static_cast<double>(r.columns);
     if (!std::isfinite(slot_us) || slot_us < 1 || !std::isfinite(row_period_us) ||
         row_period_us > UINT32_MAX) {
-        return r;
+        return;
     }
     const uint64_t point_us = static_cast<uint64_t>(std::floor(slot_us));
-    if (point_us < reserved + adc_budget) {
-        return r;  // sweep too fast for even one reading per point
+    // At least two sampler periods per window, so every pixel gets a sample.
+    if (point_us < sampling_offset + 2 * period) {
+        return;  // sweep too fast
     }
-    const uint64_t window_us = point_us - reserved;
-    const uint64_t max_samples = window_us / adc_budget;
-    const uint64_t readings =
-        p.samples_per_point == -1 ? max_samples : static_cast<uint64_t>(p.samples_per_point);
-    if (readings > max_samples) {
-        return r;  // an explicit count is never silently reduced
-    }
-    r.timing.readings_per_point = static_cast<uint32_t>(readings);
+    r.timing.readings_per_point = static_cast<uint32_t>((point_us - sampling_offset) / period);
 
-    // Row period split into per-point durations; error accumulators spread
-    // the remainders so rows and sample spacing stay exact on average.
+    // Row period split into per-point durations; an error accumulator spreads
+    // the remainder so rows stay exact on average.
     const uint64_t row_us = static_cast<uint64_t>(std::llround(row_period_us));
     const uint64_t point_base_us = row_us / r.columns;
     const uint64_t point_remainder = row_us % r.columns;
-    // Readings start evenly over the window, leaving one read budget at the
-    // end; a single reading is centred.
-    const uint64_t start_span = window_us - adc_budget;
-    const uint64_t sample_gap = readings > 1 ? start_span / (readings - 1) : 0;
-    const uint64_t sample_remainder = readings > 1 ? start_span % (readings - 1) : 0;
 
     // --- Allocation and coordinates ---------------------------------------------
     const std::size_t count = r.columns * r.rows;
+    r.zigzag = m_config.sweep_pattern == SweepPattern::Zigzag;
     r.tracking_um.reset(new (std::nothrow) float[r.columns]);
     r.stage_x_um.reset(new (std::nothrow) float[r.rows]);
     r.signal.reset(new (std::nothrow) float[count]);
-    if (!r.tracking_um || !r.stage_x_um || !r.signal) {
+    r.focus_um.reset(new (std::nothrow) float[count]);
+    if (!r.tracking_um || !r.stage_x_um || !r.signal || !r.focus_um) {
         r.status = Status::AllocationFailed;
-        return r;
+        return;
     }
-    std::fill_n(r.signal.get(), count, std::numeric_limits<float>::quiet_NaN());
+    std::fill_n(r.signal.get(), count, kFloatNaN);
+    std::fill_n(r.focus_um.get(), count, kFloatNaN);
 
     auto code_at = [&](std::size_t column) {
         uint16_t code = 0;
@@ -580,7 +687,7 @@ Scanner::Result Scanner::run(const Parameters& p) {
     for (std::size_t row = 0; row < r.rows; ++row) {
         const int32_t target = pulses_at(row);
         if (!stage_x_in_range(static_cast<int64_t>(scan_origin) + target)) {
-            return r;  // rectangle leaves the stage range
+            return;  // rectangle leaves the stage range
         }
         r.stage_x_um[row] = static_cast<float>(m_units.stage_x_um(target));
     }
@@ -589,8 +696,10 @@ Scanner::Result Scanner::run(const Parameters& p) {
     // Nothing has been output yet; everything above was validation.
     r.status = check_interrupts();
     if (!r.completed()) {
-        return r;
+        return;
     }
+    // A scan that starts locked must stay locked; LOCK 0 mid-scan is allowed.
+    const bool locked_scan = m_servo->locked();
     m_stage_x->clear_late();
     int32_t current_pulses = 0;
 
@@ -616,33 +725,32 @@ Scanner::Result Scanner::run(const Parameters& p) {
         return true;
     };
 
-    const bool zigzag = m_config.sweep_pattern == SweepPattern::Zigzag;
     for (std::size_t row = 0; row < r.rows; ++row) {
         r.status = check_interrupts();
         if (!r.completed()) {
-            return r;
+            return;
         }
-        const bool reverse = zigzag && row % 2 != 0;
+        const bool reverse = r.zigzag && row % 2 != 0;
 
         // Put tracking at the row start (full-span settling, overlapping the
         // stage move). Zigzag rows after the first already sit there.
         auto tracking_settled = get_absolute_time();
-        if (row == 0 || !zigzag) {
+        if (row == 0 || !r.zigzag) {
             write_tracking(code_at(0));
             tracking_settled = delayed_by_us(get_absolute_time(), m_tracking_flyback_settle_us);
         }
         r.status = position_row(pulses_at(row));
         if (!r.completed()) {
-            return r;
+            return;
         }
         const auto stage_settled = delayed_by_us(get_absolute_time(), m_stage_x_settle_us);
         r.status = wait_until(later(tracking_settled, stage_settled));
         if (!r.completed()) {
-            return r;
+            return;
         }
 
         uint64_t point_error = r.columns / 2;  // rounds row boundaries to nearest us
-        absolute_time_t point_start = nil_time;
+        absolute_time_t point_start = get_absolute_time();
         for (std::size_t column = 0; column < r.columns; ++column) {
             const std::size_t data_column = reverse ? r.columns - 1 - column : column;
             uint64_t duration = point_base_us;
@@ -651,74 +759,57 @@ Scanner::Result Scanner::run(const Parameters& p) {
                 ++duration;
                 point_error -= r.columns;
             }
-            // Prepare everything before this point's deadline. The first point
-            // of a row is already positioned and settled; its clock starts now.
-            const uint16_t next_code = column != 0 ? code_at(data_column) : 0;
-            uint64_t sum = 0;
-            uint64_t offset = readings == 1 ? start_span / 2 : 0;
-            uint64_t sample_error = 0;
-            r.timing.readings_completed = 0;
-            if (column == 0) {
-                point_start = get_absolute_time();
-            }
             const auto point_end = delayed_by_us(point_start, duration);
             const auto sampling_start = delayed_by_us(point_start, sampling_offset);
+            r.timing.readings_completed = 0;
 
+            // The first point of a row is already positioned and settled.
             if (column != 0) {
-                r.status = wait_until(point_start);
-                if (!r.completed()) {
-                    return r;
-                }
                 if (timing_failed(TimingStage::PointStart, point_start, m_io_margin_us)) {
-                    return r;
+                    return;
                 }
-                write_tracking(next_code);
+                write_tracking(code_at(data_column));
                 if (timing_failed(TimingStage::DacUpdate, point_start, dac_budget)) {
-                    return r;
+                    return;
                 }
+            }
+            r.status = wait_until(sampling_start);
+            if (!r.completed()) {
+                return;
+            }
+            if (timing_failed(TimingStage::AdcStart, sampling_start, m_io_margin_us)) {
+                return;
+            }
+            m_servo->begin_window();
+            r.status = wait_until(point_end);
+            const auto window = m_servo->end_window();
+            r.timing.readings_completed = window.count;
+            if (!r.completed()) {
+                return;
+            }
+            if (timing_failed(TimingStage::PointEnd, point_end, m_io_margin_us)) {
+                return;
+            }
+            if (window.count == 0) {
+                r.status = Status::TimingOverrun;
+                r.timing.stage = TimingStage::AdcRead;
+                r.timing.budget_us = duration - sampling_offset;
+                r.timing.elapsed_us = duration - sampling_offset;
+                return;
+            }
+            // A pixel taken while the lock was being lost is not committed.
+            if (locked_scan && m_servo->lost()) {
+                r.status = Status::FocusLost;
+                return;
             }
 
-            for (uint64_t i = 0; i < readings; ++i) {
-                const auto due = delayed_by_us(sampling_start, offset);
-                r.status = wait_until(due);
-                if (!r.completed()) {
-                    return r;
-                }
-                if (timing_failed(TimingStage::AdcStart, due, m_io_margin_us)) {
-                    return r;
-                }
-                sum += m_adc->read(m_config.adc_channel);
-                ++r.timing.readings_completed;
-                if (timing_failed(TimingStage::AdcRead, due, adc_budget)) {
-                    return r;
-                }
-                offset += sample_gap;
-                sample_error += sample_remainder;
-                if (readings > 1 && sample_error >= readings - 1) {
-                    ++offset;
-                    sample_error -= readings - 1;
-                }
-            }
-
-            // Store only complete, on-time averages; anything else stays NaN.
-            const float value = static_cast<float>(
-                m_units.signal(static_cast<double>(sum) / static_cast<double>(readings)));
-            if (timing_failed(TimingStage::PointEnd, point_start, duration)) {
-                return r;
-            }
-            r.signal[row * r.columns + data_column] = value;
+            const std::size_t index = row * r.columns + data_column;
+            r.signal[index] = static_cast<float>(m_units.signal(window.fes_sum / window.count));
+            r.focus_um[index] = static_cast<float>(
+                m_units.dac_um(DacAxis::Focus, window.code_sum / window.count));
             ++r.samples_acquired;
-
-            // Only the row's last point waits out its dwell here; the others
-            // go straight on to prepare the next point before this deadline.
-            if (column + 1 == r.columns) {
-                r.status = wait_until(point_end);
-                if (!r.completed()) {
-                    return r;
-                }
-                if (timing_failed(TimingStage::PointEnd, point_end, m_io_margin_us)) {
-                    return r;
-                }
+            if (progress) {
+                progress->store(r.samples_acquired);  // publishes the pixel
             }
             point_start = point_end;
         }
@@ -727,16 +818,128 @@ Scanner::Result Scanner::run(const Parameters& p) {
     // --- Optional return ------------------------------------------------------------
     r.status = check_interrupts();
     if (!r.completed()) {
-        return r;
+        return;
     }
     if (p.return_to_origin && current_pulses != 0) {
         r.status = position_row(0);
         if (!r.completed()) {
-            return r;
+            return;
         }
         r.status = wait_until(delayed_by_us(get_absolute_time(), m_stage_x_settle_us));
     }
-    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Focus sweep
+// ---------------------------------------------------------------------------
+
+void Scanner::focus_sweep(const SweepParameters& parameters, Sweep& out,
+                          std::atomic<std::size_t>* progress, const std::atomic<bool>* stop) {
+    if (!begin_operation(stop)) {
+        out = {};
+        out.status = Status::Busy;
+        return;
+    }
+    out = {};
+    if (progress) {
+        progress->store(0);
+    }
+    if (m_configuration_status != Status::Completed) {
+        out.status = m_configuration_status;
+    } else {
+        run_sweep(parameters, out, progress);
+    }
+    end_operation();
+}
+
+void Scanner::run_sweep(const SweepParameters& p, Sweep& s, std::atomic<std::size_t>* progress) {
+    s.status = Status::InvalidParameters;
+    if (!m_units.dac_calibrated(DacAxis::Focus) || !m_servo->running()) {
+        s.status = Status::InvalidConfiguration;
+        return;
+    }
+    if (m_servo->locked()) {
+        s.status = Status::FocusLocked;
+        return;
+    }
+    uint16_t start_code, end_code;
+    if (!positive(p.speed_um_s) || !m_units.dac_code(DacAxis::Focus, p.start_um, start_code) ||
+        !m_units.dac_code(DacAxis::Focus, p.end_um, end_code)) {
+        return;
+    }
+    const int step = end_code >= start_code ? 1 : -1;
+    s.points = static_cast<std::size_t>(std::abs(end_code - start_code)) + 1;
+    if (s.points > kMaxSweepPoints) {
+        return;
+    }
+    const auto& focus = m_config.calibration.focus;
+    const double lsb_um = std::abs(focus.full_scale_um - focus.zero_scale_um) /
+                          drivers::MCP4922::kMaxCode;
+    const double dwell = lsb_um / p.speed_um_s * 1e6;
+    const uint64_t dac_budget = dac_budget_us();
+    const uint64_t period = m_servo->period_us();
+    if (!std::isfinite(dwell) || dwell > UINT32_MAX || dwell < dac_budget + 2 * period) {
+        return;  // too fast for two samples per code
+    }
+    const auto dwell_us = static_cast<uint64_t>(dwell);
+
+    s.focus_um.reset(new (std::nothrow) float[s.points]);
+    s.fes.reset(new (std::nothrow) float[s.points]);
+    if (!s.focus_um || !s.fes) {
+        s.points = 0;
+        s.status = Status::AllocationFailed;
+        return;
+    }
+    std::fill_n(s.fes.get(), s.points, kFloatNaN);
+    for (std::size_t i = 0; i < s.points; ++i) {
+        const auto code = static_cast<uint16_t>(start_code + step * static_cast<int>(i));
+        s.focus_um[i] = static_cast<float>(m_units.dac_um(DacAxis::Focus, code));
+    }
+
+    s.status = check_interrupts();
+    if (!s.completed_ok()) {
+        return;
+    }
+
+    // Ramp to the start at the same speed (no jump to ring the actuator).
+    absolute_time_t next = get_absolute_time();
+    uint16_t code = m_servo->focus_code();
+    while (code != start_code) {
+        code = static_cast<uint16_t>(code < start_code ? code + 1 : code - 1);
+        s.status = wait_until(next);
+        if (!s.completed_ok()) {
+            return;
+        }
+        m_servo->set_focus(code);
+        next = delayed_by_us(next, dwell_us);
+    }
+
+    for (std::size_t i = 0; i < s.points; ++i) {
+        const absolute_time_t point_start = next;
+        s.status = wait_until(point_start);
+        if (!s.completed_ok()) {
+            return;
+        }
+        m_servo->set_focus(static_cast<uint16_t>(start_code + step * static_cast<int>(i)));
+        s.status = wait_until(delayed_by_us(point_start, dac_budget));
+        if (!s.completed_ok()) {
+            return;
+        }
+        m_servo->begin_window();
+        next = delayed_by_us(point_start, dwell_us);
+        s.status = wait_until(next);
+        const auto window = m_servo->end_window();
+        if (!s.completed_ok()) {
+            return;
+        }
+        if (window.count > 0) {
+            s.fes[i] = static_cast<float>(window.fes_sum / window.count);
+        }
+        ++s.completed;
+        if (progress) {
+            progress->store(s.completed);
+        }
+    }
 }
 
 }  // namespace scan

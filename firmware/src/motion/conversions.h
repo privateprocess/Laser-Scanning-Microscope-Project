@@ -36,7 +36,8 @@ public:
 
     bool dac_calibrated(DacAxis axis) const;
     bool dac_code(DacAxis axis, double position_um, uint16_t& code) const;
-    double dac_um(DacAxis axis, uint16_t code) const;  // NaN if uncalibrated
+    // Takes a fractional code so averaged codes keep sub-code detail.
+    double dac_um(DacAxis axis, double code) const;  // NaN if uncalibrated
 
     bool stage_x_pulses(double um, int32_t& pulses) const;  // nearest pulse
     double stage_x_um(int32_t pulses) const;

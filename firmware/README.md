@@ -1,19 +1,22 @@
 # Laser scanning microscope firmware
 
 Firmware for a Raspberry Pi Pico 2 that rasters an optical pickup (OPU) over a
-sample and records its signal, plus a Python client that drives it over USB.
+sample, plus a Python client and a local web UI that drive it over USB. A
+focus servo can lock the lens onto the surface during a scan, so the focus
+coil current gives the height at every pixel.
 
 | Axis | Key | Hardware |
 | --- | --- | --- |
 | Stage X | `SX` | TMC2209 stepper, STEP/DIR (absolute, ±6 mm from the power-on position) |
 | Tracking | `T` | MCP4922 channel A → OPU tracking coil |
 | Focus | `F` | MCP4922 channel B → OPU focus coil |
-| Signal | | MCP3208 channel 0 |
+| Focus error signal (FES) | | MCP3208 channel 0, sampled at 5 kHz |
 
 Axes are named by actuator (stage X/Y/Z for the stepper stage, tracking/focus
 for the coils) so more stage axes can be added without renaming anything.
-Core 0 handles USB, and core 1 runs the hardware jobs. At power-up the stage stays
-put, both coils are set to zero current, and the Pico's LED blinks twice.
+Core 0 handles USB, and core 1 runs the hardware jobs and, from a timer
+interrupt, the FES sampler and focus servo. At power-up the stage stays put,
+both coils are set to zero current, and the Pico's LED blinks twice.
 
 ## Layout
 
@@ -22,7 +25,8 @@ src/main.cpp               USB command server (entry point)
 src/microscope_config.h    all firmware settings: wiring, calibration, timing
 src/drivers/               MCP4922, MCP3208, TMC2209 drivers
 src/motion/                unit conversions, stepper position tracking
-src/scan/                  Scanner: raster scans and manual moves (README: timing)
+src/scan/                  Scanner: raster scans, focus sweeps, moves (README: servo, timing)
+src/servo/                 FES sampler and focus PID servo (timer interrupt)
 src/io/                    serial command protocol (README: protocol + Python usage)
 python/microscope.py       Python client / interactive prompt
 python/microscope_config.py  Python client defaults
@@ -58,8 +62,9 @@ There are two settings files:
 
 | File | Contains | Takes effect |
 | --- | --- | --- |
-| [src/microscope_config.h](src/microscope_config.h) | wiring, SPI clocks, DAC/stepper/ADC calibration, sweep pattern, settling times, IO margin, travel and memory limits | rebuild and flash |
-| [python/microscope_config.py](python/microscope_config.py) | serial port, timeout, output paths, plot DPI, scan defaults, Z-sweep defaults | restart Python |
+| [src/microscope_config.h](src/microscope_config.h) | wiring, SPI clocks, DAC/stepper/ADC calibration, sweep pattern, settling times, IO margin, travel and memory limits, sampler rate, servo limits and starting gains | rebuild and flash |
+| [python/microscope_config.py](python/microscope_config.py) | timeout, output paths, plot DPI, scan and sweep defaults | restart Python |
+| `python/local/settings.json` (gitignored) | serial port, servo gains and S-curve calibration saved from the web UI | restart Python |
 
 The Python client cannot read the firmware's calibration. If you change the Z
 range in firmware, change the Z-sweep endpoints in the Python config to match.
@@ -90,11 +95,23 @@ All values are in seconds:
 | `tracking_flyback_settle_s` | full-span tracking moves: scan start, each Flyback row return, `MOVE_*` |
 | `focus_settle_s` | focus, in `MOVE_*` |
 | `stage_x_settle_s` | stage X after every move |
-| `io_margin_s` | software allowance per SPI transfer in a scan (see [scan/README](src/scan/README.md#timing)) |
+| `io_margin_s` | lateness allowed at each scan deadline; must exceed one sampler tick (see [scan/README](src/scan/README.md#timing)) |
 
 For moves, a settling time of 0 means no wait, so you can calibrate before the
 times are measured. Scans require the tracking and stage values to be greater
 than 0.
+
+### Focus servo
+
+| Setting | Meaning |
+| --- | --- |
+| `sampler_hz` | FES sampling (and servo) rate, 100–20000 Hz; 5 kHz uses about a quarter of core 1 |
+| `focus_servo_min_um` / `focus_servo_max_um` | servo output limits; narrow them to keep the lens off the sample |
+| `focus_lost_ticks` | ticks off the S-curve or at a limit before the lock counts as lost |
+| `focus_gains` | starting `KP`/`KI`/`KD`, setpoint, `LOST` threshold and sign (change live with `SERVO`) |
+
+See [src/scan/README.md](src/scan/README.md#sampler-and-focus-servo) for how
+the servo works and [src/io/README.md](src/io/README.md#lock) for locking.
 
 `sweep_pattern` selects `Flyback`, where every row scans toward +tracking, or
 `Zigzag`, where alternate rows reverse. The configuration uses Flyback because

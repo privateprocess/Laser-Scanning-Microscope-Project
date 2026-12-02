@@ -2,7 +2,8 @@
 //
 // Core 0 handles USB input/output (io::Commands::feed/poll); core 1 runs the
 // blocking hardware jobs (io::Commands::work). At startup the stage stays put,
-// both coils go to zero current, and the on-board LED blinks twice. Between
+// both coils go to zero current, and the on-board LED blinks twice. Core 1
+// also runs the FES sampler / focus servo from a timer interrupt. Between
 // jobs, core 1 re-sends the coil currents every 100 ms, so the driver board
 // can be switched on after the Pico (e.g. with USB left plugged in).
 // Protocol: io/README.md. Settings: microscope_config.h.
@@ -21,6 +22,7 @@ io::Commands* g_commands = nullptr;
 scan::Scanner* g_scanner = nullptr;
 
 void worker_core() {
+    g_scanner->start_sampler();  // its timer interrupt runs on this core
     absolute_time_t next_refresh = get_absolute_time();
     while (true) {
         g_commands->work();

@@ -1,19 +1,26 @@
-# Serial protocol (version 2) and Python client
+# Serial protocol (version 3) and Python client
 
 USB CDC serial, ASCII, one command per line. Fields are separated by spaces or
 tabs, and lines are terminated by LF, CR or CRLF. Lines can be at most 255
 bytes. Overlong lines, or lines with control characters, are discarded in full
-and answered with `ERR LINE`. `READY 2` is sent when the host opens the port.
+and answered with `ERR LINE`. `READY 3` is sent when the host opens the port.
 At startup the stage stays put and both coils are set to zero current (DAC
 code 2048), so `T` and `F` start at the calibrated position for that code.
 
-## Axes
+## Axes and signal
 
 | Key | Axis | Hardware | Position |
 | --- | --- | --- | --- |
 | `SX` | Stage X | TMC2209 stepper | Absolute: power-on = 0; limited to the configured range (±6000 µm) |
 | `T` | Tracking | MCP4922 channel A → tracking coil | Absolute DAC position; starts at zero current (code 2048) |
-| `F` | Focus | MCP4922 channel B → focus coil | Same as tracking |
+| `F` | Focus | MCP4922 channel B → focus coil | Same as tracking; owned by the servo while locked |
+
+The ADC (MCP3208 CH0) reads the **focus error signal (FES)**. A sampler reads
+it at a fixed rate (`sampler_hz`, 5 kHz) from a timer interrupt on core 1.
+While the focus lock is on, every sample also runs one step of a PID loop that
+drives the focus coil to hold the FES at its setpoint (the S-curve's zero
+crossing). The focus position then tracks the sample surface, and the coil
+current (the commanded focus code) is the height.
 
 Arguments are `KEY=value` pairs in any order. Numbers accept decimal or
 scientific notation. NaN, Inf, unknown keys and repeated keys are rejected.
@@ -21,31 +28,39 @@ Reported positions are **quantized commanded positions**, not measurements.
 
 ## How commands run
 
-**Immediate commands** (`PING`, `STATUS`, `STOP`, `POS`, `TIMING`, `FETCH`)
-reply at once.
+**Immediate commands** (`PING`, `STATUS`, `STOP`, `POS`, `LOCK`, `SERVO`,
+`STREAM`, `TIMING`, `FETCH`) reply at once.
 
-**Hardware commands** (`MOVE_ABS`, `MOVE_REL`, `ADC`, `SCAN`) reply `OK <cmd>`
-when accepted. They run on core 1 and always finish with
+**Hardware commands** (`MOVE_ABS`, `MOVE_REL`, `ADC`, `SCAN`, `FSWEEP`) reply
+`OK <cmd>` when accepted. They run on core 1 and always finish with
 `DONE <cmd> <status> ...`, even when they fail or are cancelled. Only one job
 runs at a time. Another hardware command, or one sent during a FETCH, gets
 `ERR BUSY`; nothing is queued. Closing the port cancels the job, like `STOP`.
 
-Rejected commands get `ERR SYNTAX`, `ERR LINE`, `ERR BUSY` or `ERR NO_IMAGE`,
-and no `DONE`.
+**Asynchronous lines** can arrive at any time between replies: `TLM`
+(telemetry, after `STREAM`), `P` (scan pixels) and `W` (sweep points). A
+client should route them by their first word.
+
+Rejected commands get `ERR SYNTAX`, `ERR LINE`, `ERR BUSY`, `ERR CONFIG` or
+`ERR NO_IMAGE`, and no `DONE`.
 
 ## Commands
 
 | Command | Replies |
 | --- | --- |
-| `PING` | `PONG 2` (protocol version) |
+| `PING` | `PONG 3` (protocol version) |
 | `STATUS` | `STATUS <IDLE\|BUSY\|TRANSFER> <config_status>`, where 0 means the firmware configuration is valid |
 | `STOP` | `OK STOP`, preceded by `ABORT FETCH` if a transfer was in progress |
-| `POS` | `POS SX=<um> T=<um> F=<um>` (`ERR BUSY` while a job runs) |
+| `POS` | `POS SX=<um> T=<um> F=<um>` (also while a job runs) |
 | `MOVE_ABS [SX=] [T=] [F=] [SPEED=]` | `OK MOVE_ABS`, then `DONE MOVE_ABS <status> SX= T= F=` |
 | `MOVE_REL [SX=] [T=] [F=] [SPEED=]` | `OK MOVE_REL`, then `DONE MOVE_REL <status> SX= T= F=` |
 | `ADC` | `OK ADC`, then `DONE ADC <status> <raw_count> <signal>` |
+| `LOCK 1` / `LOCK 0` | `OK LOCK`; see [LOCK](#lock) |
+| `SERVO [KP=] [KI=] [KD=] [SET=] [LOST=] [SIGN=]` | `SERVO KP= KI= KD= SET= LOST= SIGN= STATE= RATE=` |
+| `STREAM HZ=<0..50>` | `OK STREAM`, then `TLM ...` lines; see [STREAM](#stream) |
+| `FSWEEP F0=<um> F1=<um> SPEED=<um/s>` | see [FSWEEP](#fsweep) |
 | `SCAN ...` | see [SCAN](#scan) |
-| `TIMING` | `TIMING <stage> <budget_us> <elapsed_us> <readings_per_point> <readings_completed>` |
+| `TIMING` | `TIMING <stage> <budget_us> <elapsed_us> <samples_per_pixel> <samples_completed>` |
 | `FETCH` | see [FETCH](#fetch) |
 
 ### MOVE_ABS / MOVE_REL
@@ -60,7 +75,7 @@ MOVE_REL SX=-10 T=2.5 SPEED=100   offsets from the current position
   µm/s) is required with `SX` and not allowed without it.
 - Every target is checked before anything moves. An out-of-range target
   (beyond the stage range or the coil calibration) fails the whole command
-  with status 3.
+  with status 3. Moving `F` while locked fails with status 13.
 - The coils move first, and tracking and focus latch together on LDAC. Then
   the stage moves at a constant speed with no ramp (1–30000 pulses/s). The
   command returns after every moved axis has settled (`tracking_flyback_settle_s`,
@@ -74,15 +89,80 @@ wherever the stage happens to be.
 
 ### ADC
 
-`raw_count` is 0–4095. `signal` = `signal_offset + raw × signal_per_count`, or
-`nan` if not calibrated (see [calibration](../../README.md#calibration)).
-Currently the signal equals the raw count.
+The latest FES sample. `raw_count` is 0–4095. `signal` = `signal_offset + raw ×
+signal_per_count`, or `nan` if not calibrated (see
+[calibration](../../README.md#calibration)). Currently the signal equals the
+raw count.
+
+### LOCK
+
+`LOCK 1` starts the focus servo from the current focus position (bumpless), so
+first put focus on the S-curve's linear part, near its zero crossing (sweep
+with `FSWEEP`, then `MOVE_ABS F=`). It answers `ERR BUSY` while a job runs and
+`ERR CONFIG` if focus is uncalibrated. `LOCK 0` turns the servo off at any
+time; focus stays where the servo left it.
+
+The lock is **lost** when |FES − setpoint| stays above `LOST`, or the output
+sits at a servo limit (`focus_servo_min_um/max_um`), for `focus_lost_ticks`
+samples. The servo then unlocks and puts focus back where it was when the
+trouble started. `SERVO` and `TLM` report it until the next `LOCK 1`.
+
+With only the FES there is a blind spot: far from focus the FES is also near
+its setpoint, so the servo can't tell "lost far away" from "in focus". Loss is
+caught on the way out, where the FES passes through an S-curve peak.
+
+### SERVO
+
+Sets the given values (any subset, also while locked) and reports all of them:
+
+| Key | Meaning |
+| --- | --- |
+| `KP` | proportional gain, DAC codes per FES count |
+| `KI` | integral gain, codes per (count · s) |
+| `KD` | derivative gain (on the measurement), codes · s per count |
+| `SET` | FES setpoint, raw counts (the zero crossing) |
+| `LOST` | |FES − SET| that counts as off the S-curve; 0 = only the limits |
+| `SIGN` | `1` if a higher FES needs a higher focus code, else `-1` |
+
+`STATE` is `LOCKED`, `UNLOCKED` or `LOST`; `RATE` is the sampler rate in Hz.
+Defaults come from `focus_gains` in `microscope_config.h`. The Python client
+derives starting values from a sweep (`analyze_s_curve`).
+
+### STREAM
+
+`STREAM HZ=20` sends a telemetry line about every 50 ms; `HZ=0` stops it, and
+so does closing the port.
+
+```text
+TLM MS=<ms> SX=<um> T=<um> F=<um> FES=<mean> FES_MIN=<raw> FES_MAX=<raw> N=<samples> LOCK=<0|1> LOST=<0|1> OVR=<overruns> STATE=<IDLE|BUSY|TRANSFER> PROG=<records>
+```
+
+`FES*` and `N` cover the samples since the previous line. `F` follows the
+servo, and `SX` the stage during a move. `OVR` counts sampler ticks that ran
+late (should stay 0). `PROG` is the number of pixels or sweep points the
+current (or last) job has finished.
+
+### FSWEEP
+
+```text
+FSWEEP F0=-300 F1=-700 SPEED=100
+→ OK FSWEEP
+→ W <i> <focus_um> <fes>    one per focus DAC code, as they are measured
+→ DONE FSWEEP <status> <points> <completed>
+```
+
+Ramps focus from where it is to `F0` (no jump), then steps one DAC code at a
+time to `F1` at `SPEED`, recording the mean raw FES over each step. Every step
+must last at least two sampler periods (at 5 kHz and 0.244 µm per code: 600
+µm/s at most). At most 4096 points. Focus stays at `F1`. Needs the lock off
+(status 13).
 
 ### SCAN
 
 ```text
-SCAN SX=<extent> SX_STEP=<um> T=<extent> T_STEP=<um> HZ=<rows/s> SPEED=<um/s> [ORIGIN=CENTER] [RETURN=1] [SAMPLES=1]
+SCAN SX=<extent> SX_STEP=<um> T=<extent> T_STEP=<um> HZ=<rows/s> SPEED=<um/s> [ORIGIN=CENTER] [RETURN=1]
 → OK SCAN
+→ P <k> <signal> <focus_um>   one per pixel, as they are finished
 → DONE SCAN <status> <rows> <columns> <samples_acquired> <final_sx_um> <motor_late>
 ```
 
@@ -101,8 +181,13 @@ SCAN SX=<extent> SX_STEP=<um> T=<extent> T_STEP=<um> HZ=<rows/s> SPEED=<um/s> [O
 
 - `RETURN=1` (the default) moves stage X back to its starting position after a
   successful scan. It never does after an error or `STOP`.
-- `SAMPLES` is the number of ADC readings averaged per pixel, or −1 for as many
-  as fit. It doesn't change the sweep rate.
+- Each pixel averages every FES sample in its settled window: about
+  `sampler_hz / (HZ × columns)` samples.
+- `P` records carry `k = row*columns + column`, the mean FES (`signal`) and
+  the mean commanded focus (`focus_um`). With the lock on, `focus_um` is the
+  surface height; with it off, it is constant.
+- A scan started while locked stops with status 12 if the lock is lost,
+  keeping the finished pixels.
 - `HZ` is rows per second while sampling. Moves, flyback and settling add time.
   **Keep `HZ` at 3 or below.** The firmware doesn't enforce this limit.
 - The whole rectangle must fit the tracking calibration and the stage range.
@@ -114,13 +199,13 @@ See [scan/README.md](../scan/README.md) for geometry and timing.
 
 ### FETCH
 
-Sends the retained image, complete or partial:
+Sends the retained image again, complete or partial:
 
 ```text
 BEGIN <status> <rows> <columns> <samples_acquired> <final_sx_um> <motor_late>
-SX <i> <um>       one per row
-T <j> <um>        one per column, increasing
-S <k> <signal>    rows*columns records, k = row*columns + column; nan = not acquired
+SX <i> <um>                   one per row
+T <j> <um>                    one per column, increasing
+P <k> <signal> <focus_um>     rows*columns records in index order; nan = not acquired
 END
 ```
 
@@ -132,15 +217,16 @@ interrupted reversed (Zigzag) row can have valid pixels after `nan` ones.
 ### TIMING
 
 Why the last scan ended with status 7. `stage` is `none`, `point_start`,
-`dac_update`, `adc_start`, `adc_read` or `point_end`. See
+`dac_update`, `adc_start` (the sampling window opened late), `adc_read` (a
+window got no samples) or `point_end`. See
 [scan/README.md](../scan/README.md#timing).
 
 ### STOP
 
 Cancels the running job, including a scan's return move. The job then reports
 `DONE` with status 8 (or 0 if it had already finished). Cancellation is checked
-between SPI transfers and while waiting or stepping. It does not de-energize
-the motor, park the coils or turn off the laser. **It is not an emergency stop.**
+while waiting or stepping. It does not de-energize the motor, unlock focus,
+park the coils or turn off the laser. **It is not an emergency stop.**
 
 ## Status values
 
@@ -158,6 +244,8 @@ the motor, park the coils or turn off the laser. **It is not an emergency stop.*
 | 9 | `MOTOR_DIAGNOSTIC` | TMC2209 DIAG pin went high |
 | 10 | `MOTOR_REJECTED` | The stepper driver refused the move |
 | 11 | `POSITION_UNKNOWN` | Relative coil move from an unknown position (not expected: coils are set at startup) |
+| 12 | `FOCUS_LOST` | The focus lock was lost during a locked scan |
+| 13 | `FOCUS_LOCKED` | Focus can't be moved or swept while locked |
 
 ## Python client
 

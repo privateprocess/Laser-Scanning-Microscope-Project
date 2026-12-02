@@ -61,12 +61,13 @@ bool Conversions::dac_code(DacAxis axis, double position, uint16_t& code) const 
     return true;
 }
 
-double Conversions::dac_um(DacAxis axis, uint16_t code) const {
+double Conversions::dac_um(DacAxis axis, double code) const {
     double at_zero, at_full;
-    if (code > drivers::MCP4922::kMaxCode || !dac_endpoints(axis, at_zero, at_full)) {
+    if (!(code >= 0.0 && code <= drivers::MCP4922::kMaxCode) ||
+        !dac_endpoints(axis, at_zero, at_full)) {
         return kNaN;
     }
-    return at_zero + (static_cast<double>(code) / drivers::MCP4922::kMaxCode) * (at_full - at_zero);
+    return at_zero + (code / drivers::MCP4922::kMaxCode) * (at_full - at_zero);
 }
 
 // ---- Stage X stepper --------------------------------------------------------

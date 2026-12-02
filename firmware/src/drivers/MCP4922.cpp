@@ -72,7 +72,7 @@ void MCP4922::latch() {
         return;              // tied low: the CS rising edge already latched
     }
     gpio_put((uint)m_cfg.pin_ldac, 0);
-    sleep_us(1);             // tLD (LDAC pulse width) is 100 ns minimum
+    busy_wait_us_32(1);      // tLD (LDAC pulse width) is 100 ns minimum; IRQ-safe
     gpio_put((uint)m_cfg.pin_ldac, 1);
 }
 

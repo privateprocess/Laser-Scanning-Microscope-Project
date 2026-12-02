@@ -15,25 +15,14 @@ namespace {
 using Scanner = scan::Scanner;
 
 constexpr unsigned kMaxTokens = 12;
+constexpr double kMaxStreamHz = 50.0;
+constexpr unsigned kRecordsPerPoll = 16;
 
 bool parse_number(const char* text, double& value) {
     errno = 0;
     char* end;
     value = std::strtod(text, &end);
     return end != text && *end == '\0' && errno != ERANGE && std::isfinite(value);
-}
-
-// Samples per point: a positive integer, or -1 for "as many as fit".
-bool parse_sample_count(const char* text, int32_t& value) {
-    errno = 0;
-    char* end;
-    const long count = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || errno == ERANGE || count > INT32_MAX ||
-        (count != -1 && count < 1)) {
-        return false;
-    }
-    value = static_cast<int32_t>(count);
-    return true;
 }
 
 bool parse_origin(const char* text, Scanner::Origin& value) {
@@ -64,6 +53,18 @@ bool parse_flag(const char* text, bool& value) {
     return true;
 }
 
+bool parse_sign(const char* text, int& value) {
+    if (std::strcmp(text, "1") == 0) {
+        value = 1;
+        return true;
+    }
+    if (std::strcmp(text, "-1") == 0) {
+        value = -1;
+        return true;
+    }
+    return false;
+}
+
 // One KEY=value argument. `parse` stores the value and returns false if it
 // is malformed; `seen` rejects repeated keys.
 struct Field {
@@ -84,6 +85,15 @@ bool parse_optional_number(const char* text, void* target) {
         return false;
     }
     *static_cast<std::optional<double>*>(target) = value;
+    return true;
+}
+
+bool parse_optional_sign(const char* text, void* target) {
+    int value;
+    if (!parse_sign(text, value)) {
+        return false;
+    }
+    *static_cast<std::optional<int>*>(target) = value;
     return true;
 }
 
@@ -116,7 +126,7 @@ Commands::Commands(Scanner& scanner, Write write, void* context)
     : m_scanner(scanner), m_write(write), m_context(context) {}
 
 void Commands::emit(const char* format, ...) {
-    char text[192];
+    char text[256];
     va_list args;
     va_start(args, format);
     std::vsnprintf(text, sizeof(text), format, args);
@@ -135,6 +145,7 @@ const char* Commands::name(Kind kind) {
         case Kind::MoveRel: return "MOVE_REL";
         case Kind::Adc: return "ADC";
         case Kind::Scan: return "SCAN";
+        case Kind::Sweep: return "FSWEEP";
     }
     return "UNKNOWN";
 }
@@ -198,7 +209,6 @@ bool Commands::parse_move(char** args, unsigned count, Scanner::Move& move) {
 bool Commands::parse_scan(char** args, unsigned count, Scanner::Parameters& scan) {
     scan.origin = Scanner::Origin::Center;
     scan.return_to_origin = true;
-    scan.samples_per_point = 1;
     Field fields[] = {
         {"SX", parse_into<double, parse_number>, &scan.stage_x_extent_um},
         {"SX_STEP", parse_into<double, parse_number>, &scan.stage_x_step_um},
@@ -208,7 +218,6 @@ bool Commands::parse_scan(char** args, unsigned count, Scanner::Parameters& scan
         {"SPEED", parse_into<double, parse_number>, &scan.stage_x_speed_um_s},
         {"ORIGIN", parse_into<Scanner::Origin, parse_origin>, &scan.origin},
         {"RETURN", parse_into<bool, parse_flag>, &scan.return_to_origin},
-        {"SAMPLES", parse_into<int32_t, parse_sample_count>, &scan.samples_per_point},
     };
     if (!parse_fields(args, count, fields)) {
         return false;
@@ -218,6 +227,55 @@ bool Commands::parse_scan(char** args, unsigned count, Scanner::Parameters& scan
             return false;
         }
     }
+    return true;
+}
+
+bool Commands::parse_sweep(char** args, unsigned count, Scanner::SweepParameters& sweep) {
+    Field fields[] = {
+        {"F0", parse_into<double, parse_number>, &sweep.start_um},
+        {"F1", parse_into<double, parse_number>, &sweep.end_um},
+        {"SPEED", parse_into<double, parse_number>, &sweep.speed_um_s},
+    };
+    if (!parse_fields(args, count, fields)) {
+        return false;
+    }
+    for (const auto& field : fields) {
+        if (!field.seen) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// SERVO [KP= KI= KD= SET= LOST= SIGN=]: change the given values, then report.
+bool Commands::servo_command(char** args, unsigned count) {
+    std::optional<double> kp, ki, kd, setpoint, lost;
+    std::optional<int> sign;
+    Field fields[] = {
+        {"KP", parse_optional_number, &kp},
+        {"KI", parse_optional_number, &ki},
+        {"KD", parse_optional_number, &kd},
+        {"SET", parse_optional_number, &setpoint},
+        {"LOST", parse_optional_number, &lost},
+        {"SIGN", parse_optional_sign, &sign},
+    };
+    if (!parse_fields(args, count, fields) || (lost && *lost < 0.0)) {
+        return false;
+    }
+    auto* servo = m_scanner.focus_servo();
+    if (!servo) {
+        emit("ERR CONFIG\n");
+        return true;
+    }
+    auto gains = servo->gains();
+    gains.kp = static_cast<float>(kp.value_or(gains.kp));
+    gains.ki = static_cast<float>(ki.value_or(gains.ki));
+    gains.kd = static_cast<float>(kd.value_or(gains.kd));
+    gains.setpoint = static_cast<float>(setpoint.value_or(gains.setpoint));
+    gains.lost = static_cast<float>(lost.value_or(gains.lost));
+    gains.sign = sign.value_or(gains.sign);
+    servo->set_gains(gains);
+    emit_servo();
     return true;
 }
 
@@ -272,14 +330,59 @@ void Commands::command(char* line) {
         emit("OK STOP\n");
         return;
     }
-    // The commands below read state that the worker changes while a job runs.
-    const bool reads_job_state = is("POS") || is("TIMING") || is("FETCH");
-    if (reads_job_state && arg_count == 0 && (job_pending() || m_transfer)) {
-        emit("ERR BUSY\n");
+    if (is("POS") && arg_count == 0) {
+        emit_position("POS", m_scanner.position());  // atomics: fine while busy
         return;
     }
-    if (is("POS") && arg_count == 0) {
-        emit_position("POS", m_scanner.position());
+    if (is("LOCK") && arg_count == 1) {
+        bool on;
+        if (!parse_flag(args[0], on)) {
+            emit("ERR SYNTAX\n");
+            return;
+        }
+        if (!on) {
+            m_scanner.unlock_focus();
+            emit("OK LOCK\n");
+            return;
+        }
+        // Locking takes over focus, which a running job may be writing.
+        if (job_pending()) {
+            emit("ERR BUSY\n");
+            return;
+        }
+        if (m_scanner.lock_focus() != Scanner::Status::Completed) {
+            emit("ERR CONFIG\n");
+            return;
+        }
+        emit("OK LOCK\n");
+        return;
+    }
+    if (is("SERVO")) {
+        if (!servo_command(args, arg_count)) {
+            emit("ERR SYNTAX\n");
+        }
+        return;
+    }
+    if (is("STREAM") && arg_count == 1) {
+        std::optional<double> hz;
+        Field fields[] = {{"HZ", parse_optional_number, &hz}};
+        if (!parse_fields(args, arg_count, fields) || !hz || *hz < 0.0 || *hz > kMaxStreamHz) {
+            emit("ERR SYNTAX\n");
+            return;
+        }
+        m_stream_period_us = *hz > 0.0 ? static_cast<uint32_t>(std::lround(1e6 / *hz)) : 0;
+        m_next_telemetry = delayed_by_us(get_absolute_time(), m_stream_period_us);
+        m_stats_pending = false;
+        if (auto* servo = m_scanner.focus_servo()) {
+            servo->request_stats();  // start the first interval now
+        }
+        emit("OK STREAM\n");
+        return;
+    }
+    // The commands below read state that the worker changes while a job runs.
+    const bool reads_job_state = is("TIMING") || is("FETCH");
+    if (reads_job_state && arg_count == 0 && (job_pending() || m_transfer)) {
+        emit("ERR BUSY\n");
         return;
     }
     if (is("TIMING") && arg_count == 0) {
@@ -292,7 +395,7 @@ void Commands::command(char* line) {
         return;
     }
     if (is("FETCH") && arg_count == 0) {
-        if (!m_image.stage_x_um || !m_image.tracking_um || !m_image.signal) {
+        if (!m_image.stage_x_um || !m_image.tracking_um || !m_image.signal || !m_image.focus_um) {
             emit("ERR NO_IMAGE\n");
             return;
         }
@@ -315,6 +418,9 @@ void Commands::command(char* line) {
     } else if (is("SCAN")) {
         job.kind = Kind::Scan;
         valid = parse_scan(args, arg_count, job.scan);
+    } else if (is("FSWEEP")) {
+        job.kind = Kind::Sweep;
+        valid = parse_sweep(args, arg_count, job.sweep);
     }
     if (!valid) {
         emit("ERR SYNTAX\n");
@@ -330,6 +436,8 @@ void Commands::submit(const Job& job) {
     }
     m_job = job;  // core 1 doesn't read m_job until it sees Queued
     m_stop.store(false);
+    m_progress.store(0);
+    m_streamed = 0;
     m_state.store(State::Queued);
     emit("OK %s\n", name(job.kind));
 }
@@ -347,10 +455,12 @@ void Commands::work() {
 
     switch (job.kind) {
         case Kind::Scan:
-            // Free the previous image first: two full images don't fit in RAM.
-            m_image = {};
-            m_image = m_scanner.scan(job.scan, &m_stop);
+            m_scanner.scan(job.scan, m_image, &m_progress, &m_stop);
             m_status = m_image.status;
+            break;
+        case Kind::Sweep:
+            m_scanner.focus_sweep(job.sweep, m_sweep, &m_progress, &m_stop);
+            m_status = m_sweep.status;
             break;
         case Kind::MoveAbs:
         case Kind::MoveRel:
@@ -376,19 +486,74 @@ void Commands::emit_scan_summary(const char* prefix) {
          m_image.motor_was_late ? 1u : 0u);
 }
 
-void Commands::poll() {
-    const bool ready = m_state.load() == State::Ready;
-    if (ready) {
-        m_state.store(State::Idle);
-    }
+void Commands::emit_pixel(std::size_t index) {
+    emit("P %lu %.9g %.9g\n", static_cast<unsigned long>(index),
+         static_cast<double>(m_image.signal[index]), static_cast<double>(m_image.focus_um[index]));
+}
 
-    // Only this core submits jobs, so the results cannot change while they
-    // are being reported.
-    if (ready) {
+void Commands::emit_servo() {
+    auto* servo = m_scanner.focus_servo();
+    const auto g = servo->gains();
+    const char* state = servo->locked() ? "LOCKED" : servo->lost() ? "LOST" : "UNLOCKED";
+    emit("SERVO KP=%.9g KI=%.9g KD=%.9g SET=%.9g LOST=%.9g SIGN=%d STATE=%s RATE=%.9g\n",
+         static_cast<double>(g.kp), static_cast<double>(g.ki), static_cast<double>(g.kd),
+         static_cast<double>(g.setpoint), static_cast<double>(g.lost), g.sign, state,
+         1e6 / servo->period_us());
+}
+
+void Commands::emit_telemetry() {
+    const auto p = m_scanner.position();
+    auto* servo = m_scanner.focus_servo();
+    servo::FocusServo::Stats stats;
+    bool locked = false;
+    bool lost = false;
+    unsigned long overruns = 0;
+    if (servo) {
+        stats = servo->published_stats();
+        locked = servo->locked();
+        lost = servo->lost();
+        overruns = servo->overruns();
+    }
+    const double mean = stats.count ? static_cast<double>(stats.fes_mean) : NAN;
+    const char* state = m_transfer ? "TRANSFER" : job_pending() ? "BUSY" : "IDLE";
+    emit("TLM MS=%llu SX=%.9g T=%.9g F=%.9g FES=%.6g FES_MIN=%u FES_MAX=%u N=%lu LOCK=%u "
+         "LOST=%u OVR=%lu STATE=%s PROG=%lu\n",
+         static_cast<unsigned long long>(to_us_since_boot(get_absolute_time()) / 1000),
+         p.stage_x_um, p.tracking_um, p.focus_um, mean, stats.fes_min, stats.fes_max,
+         static_cast<unsigned long>(stats.count), locked ? 1u : 0u, lost ? 1u : 0u, overruns,
+         state, static_cast<unsigned long>(m_progress.load()));
+}
+
+bool Commands::stream_records() {
+    const std::size_t done = m_progress.load();
+    for (unsigned i = 0; i < kRecordsPerPoll && m_streamed < done; ++i, ++m_streamed) {
+        if (m_job.kind == Kind::Scan) {
+            emit_pixel(Scanner::pixel_index(m_image, m_streamed));
+        } else if (m_job.kind == Kind::Sweep) {
+            emit("W %lu %.9g %.9g\n", static_cast<unsigned long>(m_streamed),
+                 static_cast<double>(m_sweep.focus_um[m_streamed]),
+                 static_cast<double>(m_sweep.fes[m_streamed]));
+        }
+    }
+    return m_streamed >= done;
+}
+
+void Commands::poll() {
+    const State state = m_state.load();
+    if (state == State::Running) {
+        stream_records();
+    } else if (state == State::Ready && stream_records()) {
+        // Only this core submits jobs, so the results cannot change while they
+        // are being reported.
+        m_state.store(State::Idle);
         const auto status = static_cast<unsigned>(m_status);
         switch (m_job.kind) {
             case Kind::Scan:
                 emit_scan_summary("DONE SCAN");
+                break;
+            case Kind::Sweep:
+                emit("DONE FSWEEP %u %lu %lu\n", status, static_cast<unsigned long>(m_sweep.points),
+                     static_cast<unsigned long>(m_sweep.completed));
                 break;
             case Kind::MoveAbs:
             case Kind::MoveRel: {
@@ -401,6 +566,24 @@ void Commands::poll() {
                 emit("DONE ADC %u %u %.17g\n", status, m_raw,
                      m_scanner.conversions().signal(m_raw));
                 break;
+        }
+    }
+
+    // Telemetry: when due, ask the sampler for its statistics; send the line
+    // once a tick has published them (or at once if it isn't running).
+    auto* servo = m_scanner.focus_servo();
+    if (m_stream_period_us && !m_stats_pending && time_reached(m_next_telemetry)) {
+        m_stats_pending = true;
+        if (servo && servo->running()) {
+            servo->request_stats();
+        }
+    }
+    if (m_stats_pending && (!servo || !servo->running() || servo->stats_ready())) {
+        m_stats_pending = false;
+        emit_telemetry();
+        m_next_telemetry = delayed_by_us(m_next_telemetry, m_stream_period_us);
+        if (time_reached(m_next_telemetry)) {
+            m_next_telemetry = delayed_by_us(get_absolute_time(), m_stream_period_us);
         }
     }
 
@@ -419,8 +602,7 @@ void Commands::poll() {
         emit("T %lu %.9g\n", static_cast<unsigned long>(j),
              static_cast<double>(m_image.tracking_um[j]));
     } else if (i < rows + columns + rows * columns) {
-        const std::size_t k = i - rows - columns;
-        emit("S %lu %.9g\n", static_cast<unsigned long>(k), static_cast<double>(m_image.signal[k]));
+        emit_pixel(i - rows - columns);
     } else {
         emit("END\n");
         m_transfer = false;
@@ -432,6 +614,8 @@ void Commands::disconnected() {
     m_length = 0;
     m_discard = false;
     m_transfer = false;
+    m_stream_period_us = 0;
+    m_stats_pending = false;
 }
 
 }  // namespace io

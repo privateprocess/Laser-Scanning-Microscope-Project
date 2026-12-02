@@ -14,6 +14,7 @@ add_executable(scan_test
     ../src/motion/conversions.cpp
     ../src/motion/motion_controller.cpp
     ../src/scan/scan.cpp
+    ../src/servo/focus_servo.cpp
 )
 target_include_directories(scan_test PRIVATE fakes ../src)
 # -UNDEBUG keeps assert() active in every build type.

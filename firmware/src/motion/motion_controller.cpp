@@ -28,12 +28,15 @@ MotionController::Status MotionController::move_to(int32_t target, uint32_t pps,
         if (stopped || m_motor.diag()) {
             m_motor.abort();
             m_position += m_motor.completed_steps();
+            m_live_position.store(m_position);
             return stopped ? Status::Cancelled : Status::Diagnostic;
         }
         m_motor.poll();
+        m_live_position.store(m_position + m_motor.completed_steps());
         tight_loop_contents();
     }
     m_position = target;
+    m_live_position.store(m_position);
     return Status::Completed;
 }
 

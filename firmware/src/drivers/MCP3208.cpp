@@ -50,7 +50,7 @@ uint16_t MCP3208::convert(bool single_ended, uint8_t select) {
     gpio_put(m_cfg.pin_cs, 0);
     spi_write_read_blocking(m_cfg.spi, tx, rx, 3);
     gpio_put(m_cfg.pin_cs, 1);
-    sleep_us(1);   // tCSH: CS stays high 500 ns minimum between conversions
+    busy_wait_us_32(1);   // tCSH: CS stays high 500 ns minimum; IRQ-safe
 
     // rx[1] holds three undefined bits, the null bit, then B11:B8.
     return (uint16_t)(((rx[1] & 0x0F) << 8) | rx[2]);
