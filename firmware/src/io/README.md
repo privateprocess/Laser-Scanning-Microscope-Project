@@ -253,33 +253,16 @@ park the coils or turn off the laser. **It is not an emergency stop.**
 python3 -m pip install -r python/requirements.txt
 ```
 
+Everyday use goes through the web UI (`python3 python/webui/server.py`) or the
+interactive prompt; see [python/COMMANDS.md](../../python/COMMANDS.md) for both.
+
 ### Interactive prompt
 
 Run `python/microscope.py` with no arguments; this also works with F5 in IDLE.
 Alternatively, pass just the port: `python3 python/microscope.py /dev/ttyACM0`.
-
-```text
-microscope> ping
-microscope> pos
-microscope> move-abs --f -25
-microscope> move-rel --sx 100 --speed 200
-microscope> adc
-microscope> scan 1000 20 1000 20 2 200 --samples-per-point -1 --image data/test.png
-microscope> focus-sweep --show
-microscope> help move-abs
-microscope> quit
-```
-
 Commands are `ping`, `status`, `pos`, `timing`, `stop`, `adc`, `move-abs`,
-`move-rel`, `scan` and `focus-sweep`.
-
-- `scan` takes its six numbers positionally: SX extent, SX step, T extent,
-  T step, rows/s (3 at most), and stage speed. Its options are `--origin`, `--no-return`,
-  `--samples-per-point`, `--output file.csv`, `--no-csv` and `--image file.png`.
-- `focus-sweep` steps focus from `--start` to `--end` and back, reading the raw
-  ADC at each point, and saves a plot of both legs, which shows hysteresis.
-  Afterwards focus returns to where it was before the sweep (or stays at
-  `--start` if it had never been set).
+`move-rel`, `lock`, `unlock`, `servo`, `focus-sweep` and `scan`; `help <command>`
+lists the options.
 
 Each command finishes before the next prompt. Ctrl-C, a timeout or an
 unexpected reply sends `STOP` and closes the session. Nothing is retried
@@ -297,22 +280,32 @@ keeping to `pictures/finals/`.
 ### API
 
 ```python
-from microscope import Microscope, Status
+from microscope import Microscope, Status, analyze_s_curve, saved_calibration
 
 with Microscope('/dev/ttyACM0') as scope:
-    status, pos = scope.move_abs(sx=0, t=0, f=-250, speed=200)
-    status, raw, signal = scope.read_adc()
-    status, pos = scope.move_rel(t=5)
+    scope.on_telemetry = print           # TLM lines, while waiting or in scope.pump(seconds)
+    scope.stream(10)
+    status, pos = scope.move_abs(sx=0, t=0, f=-470, speed=200)
 
-    scope.start_scan(sx_extent_um=1000, sx_step_um=20, t_extent_um=1000, t_step_um=20,
-                     sweep_hz=2, speed_um_s=200, samples_per_point=-1)
+    sweep = scope.focus_sweep(start_um=-460, end_um=-500, speed_um_s=50)
+    calibration = analyze_s_curve(sweep)  # setpoint, slope, zero crossing, capture range
+    scope.servo(**calibration.suggested_gains())
+    scope.move_abs(f=calibration.zero_um)
+    scope.lock()
+
+    scope.on_pixel = lambda k, signal, focus: None   # live pixels
+    scope.start_scan(sx_extent_um=200, sx_step_um=2, t_extent_um=200, t_step_um=2,
+                     sweep_hz=2, speed_um_s=200)
     info = scope.wait_scan()
     if info.samples_acquired:
-        image = scope.fetch()      # image.stage_x_um[row], .tracking_um[col], .signal[row][col]
-        image.save_csv('scan.csv')
-        image.save_image('scan.png')
+        image = scope.fetch()   # .stage_x_um[row], .tracking_um[col], .signal/.focus_um[row][col]
+        heights = image.height_um(calibration)
+        image.save_all('data/scans/test', calibration=calibration)
+    scope.unlock()
 ```
 
 Check the returned status before trusting the other values. `scope.stop()`
 only writes, so you can call it from another thread while a different thread
-waits for `DONE`.
+waits for `DONE`. `simulator.SimulatedSerial()` passed as
+`Microscope(transport=...)` gives a simulated microscope for trying things
+without hardware.

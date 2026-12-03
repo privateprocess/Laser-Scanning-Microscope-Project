@@ -29,7 +29,10 @@ src/scan/                  Scanner: raster scans, focus sweeps, moves (README: s
 src/servo/                 FES sampler and focus PID servo (timer interrupt)
 src/io/                    serial command protocol (README: protocol + Python usage)
 python/microscope.py       Python client / interactive prompt
-python/microscope_config.py  Python client defaults
+python/microscope_config.py  Python client defaults (machine-specific ones: python/local/)
+python/webui/              local web UI (server.py + static page)
+python/simulator.py        simulated microscope for the UI and tests
+python/COMMANDS.md         how to use the web UI and prompt
 tests/                     host (PC) tests of the firmware against fake SDK headers
 examples/                  standalone DAC and stepper bring-up programs
 ```
@@ -52,9 +55,20 @@ ctest --test-dir build/host-tests --output-on-failure
 cd python && python3 -m unittest
 ```
 
-The host tests run the real scanner, motion, command and driver code against
-simulated GPIO, SPI and time. They cannot check electrical timing, mechanics or
-calibration.
+The host tests run the real scanner, servo, motion, command and driver code
+against simulated GPIO, SPI, time and timer interrupts, with a simulated FES
+S-curve for the servo. The Python tests cover the client, and the web UI server
+against `python/simulator.py`. None of them can check electrical timing,
+mechanics, servo stability on the real actuator, or calibration.
+
+## Use
+
+```sh
+python3 python/webui/server.py    # web UI on http://127.0.0.1:8000 (--simulate without hardware)
+python3 python/microscope.py      # interactive prompt
+```
+
+See [python/COMMANDS.md](python/COMMANDS.md).
 
 ## Configuration
 

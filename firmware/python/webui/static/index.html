@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Microscope</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #fff; --ink: #1b1f24; --muted: #5d6673; --line: #d5d9df;
+    --accent: #1f6feb; --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --chart: #fafbfc;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1216; --panel: #171b21; --ink: #e6e9ee; --muted: #9aa4b1; --line: #2d333b;
+      --accent: #4c8dff; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --chart: #12161b;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.4 system-ui, sans-serif; }
+  header {
+    position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  .chip { padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); color: var(--muted); }
+  .chip.ok { color: var(--ok); border-color: var(--ok); }
+  .chip.warn { color: var(--warn); border-color: var(--warn); }
+  .chip.bad { color: var(--bad); border-color: var(--bad); }
+  .spacer { flex: 1; }
+  button {
+    font: inherit; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--ink); cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #stop {
+    background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 700;
+    padding: 6px 18px; letter-spacing: 0.05em;
+  }
+  input, select {
+    font: inherit; padding: 3px 6px; border: 1px solid var(--line); border-radius: 5px;
+    background: var(--panel); color: var(--ink); min-width: 0;
+  }
+  input[type=number] { width: 7em; }
+  main {
+    display: grid; gap: 10px; padding: 10px 12px;
+    grid-template-columns: minmax(280px, 1fr) minmax(320px, 1.4fr) minmax(300px, 1.2fr);
+  }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 720px) { main { grid-template-columns: 1fr; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px; min-width: 0; }
+  section h2 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .wide { grid-column: span 2; }
+  @media (max-width: 720px) { .wide { grid-column: auto; } }
+  .readout { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-variant-numeric: tabular-nums; }
+  .readout b { font-size: 18px; font-weight: 600; }
+  .readout span { color: var(--muted); align-self: center; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 3px 4px; vertical-align: middle; }
+  .form { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 6px 10px; }
+  .form label { display: flex; flex-direction: column; gap: 2px; color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+  canvas { display: block; width: 100%; background: var(--chart); border: 1px solid var(--line); border-radius: 4px; }
+  canvas.chart { height: 110px; margin-bottom: 6px; }
+  canvas.image { image-rendering: pixelated; width: auto; }
+  .muted { color: var(--muted); }
+  .mono { font-family: ui-monospace, monospace; }
+  #log { height: 180px; overflow: auto; white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 12px; }
+  progress { width: 100%; }
+  .kbd { font-family: ui-monospace, monospace; border: 1px solid var(--line); border-radius: 3px; padding: 0 3px; }
+  .images { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  @media (max-width: 720px) { .images { grid-template-columns: 1fr; } }
+  #scans a { color: var(--accent); }
+  #error { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Microscope</h1>
+  <input id="port" list="ports" placeholder="/dev/ttyACM0" size="22" title="Serial port">
+  <datalist id="ports"></datalist>
+  <button id="connect">Connect</button>
+  <button id="disconnect">Disconnect</button>
+  <span id="conn" class="chip">disconnected</span>
+  <span id="lockchip" class="chip">unlocked</span>
+  <span id="busychip" class="chip">idle</span>
+  <span id="error"></span>
+  <span class="spacer"></span>
+  <button id="stop" title="Cancel the running job (Esc)">STOP</button>
+</header>
+
+<main>
+  <section>
+    <h2>Position</h2>
+    <div class="readout">
+      <span>Stage X</span><b id="r-sx">–</b>
+      <span>Tracking</span><b id="r-t">–</b>
+      <span>Focus</span><b id="r-f">–</b>
+      <span>FES</span><b id="r-fes">–</b>
+      <span>FES range</span><span id="r-fesrange" class="mono">–</span>
+      <span>Samples / overruns</span><span id="r-ovr" class="mono">–</span>
+    </div>
+    <h2 style="margin-top:12px">Jog</h2>
+    <table>
+      <tr><td>SX</td>
+        <td><select id="step-sx"><option>0.3125</option><option>1</option><option selected>10</option><option>100</option><option>1000</option></select> µm</td>
+        <td><button data-jog="sx" data-dir="-1">◀</button> <button data-jog="sx" data-dir="1">▶</button></td>
+        <td><input id="abs-sx" type="number" step="any" placeholder="abs µm"> <button data-go="sx">Go</button></td></tr>
+      <tr><td>T</td>
+        <td><select id="step-t"><option>0.25</option><option selected>1</option><option>10</option><option>100</option></select> µm</td>
+        <td><button data-jog="t" data-dir="-1">▼</button> <button data-jog="t" data-dir="1">▲</button></td>
+        <td><input id="abs-t" type="number" step="any" placeholder="abs µm"> <button data-go="t">Go</button></td></tr>
+      <tr><td>F</td>
+        <td><select id="step-f"><option>0.25</option><option selected>1</option><option>5</option><option>25</option><option>100</option></select> µm</td>
+        <td><button data-jog="f" data-dir="-1">−</button> <button data-jog="f" data-dir="1">+</button></td>
+        <td><input id="abs-f" type="number" step="any" placeholder="abs µm"> <button data-go="f">Go</button></td></tr>
+    </table>
+    <div class="row"><label>SX speed <input id="speed" type="number" value="500" step="any"> µm/s</label></div>
+    <p class="muted">Keys (outside text fields): <span class="kbd">←</span><span class="kbd">→</span> SX,
+      <span class="kbd">↑</span><span class="kbd">↓</span> T, <span class="kbd">PgUp</span><span class="kbd">PgDn</span> F,
+      <span class="kbd">Esc</span> STOP. Focus can't move while locked.</p>
+  </section>
+
+  <section>
+    <h2>Live (last 10 s)</h2>
+    <div class="muted">FES (mean, min–max band) and setpoint</div>
+    <canvas id="c-fes" class="chart"></canvas>
+    <div class="muted">Focus (µm)</div>
+    <canvas id="c-focus" class="chart"></canvas>
+    <div class="muted">Stage X (µm, blue) and tracking (µm, orange)</div>
+    <canvas id="c-xy" class="chart"></canvas>
+  </section>
+
+  <section>
+    <h2>Focus</h2>
+    <div class="form">
+      <label>Sweep from (µm)<input id="sw-start" type="number" step="any" value="0"></label>
+      <label>to (µm)<input id="sw-end" type="number" step="any" value="-1000"></label>
+      <label>Speed (µm/s)<input id="sw-speed" type="number" step="any" value="100"></label>
+    </div>
+    <div class="row">
+      <button id="sweep" class="primary">Sweep</button>
+      <button id="save-sweep">Save sweep</button>
+      <span id="sw-progress" class="muted"></span>
+    </div>
+    <canvas id="c-scurve" class="chart" style="height:150px"></canvas>
+    <div id="calib" class="muted mono">No S-curve yet.</div>
+    <h2 style="margin-top:10px">Servo</h2>
+    <div class="form">
+      <label>KP (codes/count)<input id="sv-kp" type="number" step="any"></label>
+      <label>KI (codes/count·s)<input id="sv-ki" type="number" step="any"></label>
+      <label>KD (codes·s/count)<input id="sv-kd" type="number" step="any"></label>
+      <label>Setpoint (counts)<input id="sv-setpoint" type="number" step="any"></label>
+      <label>Lost at |error| ≥<input id="sv-lost" type="number" step="any" min="0"></label>
+      <label>Sign<select id="sv-sign"><option>1</option><option>-1</option></select></label>
+    </div>
+    <div class="row">
+      <button id="sv-apply">Apply</button>
+      <button id="sv-suggest">Use suggested</button>
+      <button id="sv-save" title="Store S-curve and servo settings in local/settings.json">Save calibration</button>
+    </div>
+    <div class="row">
+      <button id="focus-lock" class="primary" title="Move focus to the S-curve zero, then lock">Focus &amp; lock</button>
+      <button id="lock">Lock here</button>
+      <button id="unlock">Unlock</button>
+      <span id="sv-state" class="muted"></span>
+    </div>
+  </section>
+
+  <section class="wide">
+    <h2>Scan</h2>
+    <div class="form">
+      <label>SX extent (µm, sign = direction)<input id="sc-sx" type="number" step="any" value="100"></label>
+      <label>SX step (µm)<input id="sc-sxstep" type="number" step="any" value="2"></label>
+      <label>T extent (µm)<input id="sc-t" type="number" step="any" value="100"></label>
+      <label>T step (µm)<input id="sc-tstep" type="number" step="any" value="2"></label>
+      <label>Rows/s (≤ 3)<input id="sc-hz" type="number" step="any" value="2" max="3"></label>
+      <label>Stage speed (µm/s)<input id="sc-speed" type="number" step="any" value="200"></label>
+      <label>Origin<select id="sc-origin"><option>CENTER</option><option>BOTTOM_LEFT</option><option>BOTTOM_RIGHT</option><option>TOP_LEFT</option><option>TOP_RIGHT</option></select></label>
+      <label>Return to start<select id="sc-return"><option value="1">yes</option><option value="0">no</option></select></label>
+      <label>Note<input id="sc-note" type="text" placeholder="saved with the data"></label>
+    </div>
+    <div class="row">
+      <button id="scan" class="primary">Start scan</button>
+      <span id="sc-estimate" class="muted"></span>
+      <span class="spacer"></span>
+      <label>Show <select id="sc-channel"><option value="signal">signal (FES)</option><option value="height">height</option><option value="focus">focus</option></select></label>
+    </div>
+    <progress id="sc-progress" value="0" max="1"></progress>
+    <div class="images">
+      <div><div class="muted" id="sc-title">Live image</div><canvas id="c-image" class="image"></canvas></div>
+      <div>
+        <div class="muted">Pixel</div><div id="sc-hover" class="mono">–</div>
+        <div class="muted" style="margin-top:8px">Saved scans (newest first; click a name to view)</div>
+        <div id="scans" class="mono"></div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Console</h2>
+    <div class="row"><input id="raw" type="text" placeholder="raw command, e.g. SERVO" style="flex:1"><button id="raw-send">Send</button></div>
+    <div id="log"></div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>
