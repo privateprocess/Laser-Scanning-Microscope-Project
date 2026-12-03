@@ -27,7 +27,8 @@ SCAN_ORIGIN = "CENTER"
 SCANS_DIR = DATA_DIR / "scans"  # the web UI saves one folder per scan here
 
 # Focus sweep (FSWEEP). Keep inside the firmware's focus calibration range (the
-# client can't read it). At most 600 µm/s at the 5 kHz sampler rate.
+# client can't read it). At most about 460 µm/s with the firmware's current
+# settings (each 0.244 µm code step must last ~520 µs).
 FOCUS_SWEEP_START_UM = 0.0
 FOCUS_SWEEP_END_UM = -1000.0
 FOCUS_SWEEP_SPEED_UM_S = 100.0

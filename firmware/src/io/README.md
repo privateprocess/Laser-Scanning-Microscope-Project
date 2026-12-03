@@ -153,8 +153,8 @@ FSWEEP F0=-300 F1=-700 SPEED=100
 
 Ramps focus from where it is to `F0` (no jump), then steps one DAC code at a
 time to `F1` at `SPEED`, recording the mean raw FES over each step. Every step
-must last at least two sampler periods (at 5 kHz and 0.244 µm per code: 600
-µm/s at most). At most 4096 points. Focus stays at `F1`. Needs the lock off
+must hold the DAC budget plus two sampler periods (about 520 µs with the
+current settings, so at most about 460 µm/s at 0.244 µm per code). At most 4096 points. Focus stays at `F1`. Needs the lock off
 (status 13).
 
 ### SCAN
